@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="大富豪" />
+  <meta name="theme-color" content="#0d6e4c" />
+  <title>大富豪 - 完全カスタム＆10段階CPU・オンライン対戦</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-heimin">
+  <!-- 背景レイヤー（エメラルドグリーン＋街並み・公園シルエット＋階級／革命ムード） -->
+  <div id="bg-backdrop" class="bg-backdrop" aria-hidden="true">
+    <div class="bg-sky"></div>
+    <div class="bg-glow"></div>
+    <div class="bg-particles"></div>
+    <!-- スタイリッシュな街並み＆公園シルエット SVG -->
+    <svg class="bg-skyline" viewBox="0 0 1200 320" preserveAspectRatio="xMidYMax slice" xmlns="http://www.w3.org/2000/svg">
+      <!-- 遠景の街並み -->
+      <g class="skyline-far" opacity="0.22">
+        <rect x="20" y="130" width="54" height="190" rx="3"/>
+        <rect x="82" y="90" width="46" height="230" rx="3"/>
+        <rect x="136" y="150" width="60" height="170" rx="3"/>
+        <rect x="210" y="70" width="52" height="250" rx="4"/>
+        <polygon points="236,42 254,70 218,70"/>
+        <rect x="275" y="120" width="70" height="200" rx="3"/>
+        <rect x="360" y="95" width="48" height="225" rx="3"/>
+        <rect x="425" y="145" width="84" height="175" rx="3"/>
+        <rect x="528" y="64" width="58" height="256" rx="4"/>
+        <rect x="602" y="110" width="66" height="210" rx="3"/>
+        <rect x="688" y="82" width="50" height="238" rx="3"/>
+        <rect x="752" y="138" width="78" height="182" rx="3"/>
+        <rect x="846" y="75" width="56" height="245" rx="4"/>
+        <rect x="916" y="118" width="64" height="202" rx="3"/>
+        <rect x="994" y="92" width="52" height="228" rx="3"/>
+        <rect x="1062" y="135" width="72" height="185" rx="3"/>
+        <rect x="1144" y="102" width="50" height="218" rx="3"/>
+      </g>
+      <!-- 近景の公園の丘と木々・街灯 -->
+      <g class="skyline-park" opacity="0.32">
+        <path d="M0,255 Q240,210 520,248 T1200,235 L1200,320 L0,320 Z"/>
+        <circle cx="95" cy="212" r="34"/><circle cx="132" cy="222" r="26"/><rect x="107" y="232" width="8" height="40"/>
+        <circle cx="310" cy="220" r="28"/><circle cx="340" cy="226" r="22"/><rect x="320" y="238" width="7" height="35"/>
+        <circle cx="880" cy="215" r="32"/><circle cx="918" cy="224" r="25"/><rect x="894" y="236" width="8" height="40"/>
+        <circle cx="1090" cy="208" r="36"/><circle cx="1130" cy="220" r="24"/><rect x="1102" y="232" width="8" height="42"/>
+        <!-- 公園の街灯 -->
+        <rect x="462" y="198" width="4" height="58"/><circle cx="464" cy="194" r="7" opacity="0.85"/>
+        <rect x="738" y="200" width="4" height="56"/><circle cx="740" cy="196" r="7" opacity="0.85"/>
+      </g>
+    </svg>
+    <div class="bg-revolution-fx"></div>
+  </div>
+
+  <!-- ======================================================== -->
+  <!-- タイトル画面 -->
+  <!-- ======================================================== -->
+  <section id="title-screen" class="screen active">
+    <div class="title-wrap">
+      <header class="title-hero">
+        <div class="hero-cards-emblem" aria-hidden="true">
+          <span class="emblem-card c1">♠3</span>
+          <span class="emblem-card c2">👑</span>
+          <span class="emblem-card c3">♥2</span>
+        </div>
+        <h1 class="hero-title">大富豪</h1>
+        <p class="hero-sub">完全カスタムルール × 10段階CPU × オンライン対戦</p>
+      </header>
+
+      <!-- プレイヤー名 -->
+      <div class="card-panel player-name-panel">
+        <label for="player-name-input" class="field-label">プレイヤー名</label>
+        <input id="player-name-input" type="text" maxlength="10" placeholder="あなた" autocomplete="off" />
+      </div>
+
+      <!-- CPU強さ設定（1人対戦用・一括＆個別） -->
+      <div class="card-panel cpu-setup-panel">
+        <div class="panel-header-row">
+          <span class="panel-title">🤖 CPUの強さ（Lv.1〜10）</span>
+          <button id="btn-toggle-cpu-individual" class="btn-chip" type="button">個別設定</button>
+        </div>
+
+        <div id="cpu-bulk-box">
+          <div class="lv-slider-row">
+            <input id="cpu-bulk-slider" type="range" min="1" max="10" value="5" />
+            <span id="cpu-bulk-badge" class="lv-pill">Lv.5 中級</span>
+          </div>
+          <p id="cpu-bulk-desc" class="lv-desc">8切りや革命も狙う、遊びやすい標準レベル</p>
+        </div>
+
+        <div id="cpu-individual-box" class="cpu-ind-grid hidden">
+          <!-- JSで3キャラ分のスライダーを描画 -->
+        </div>
+      </div>
+
+      <!-- メインアクションボタン -->
+      <div class="title-actions">
+        <button id="btn-start-cpu" class="btn btn-primary btn-lg" type="button">
+          <span class="btn-icon">🤖</span>
+          <span class="btn-text">1人で遊ぶ（vs CPU）</span>
+        </button>
+
+        <button id="btn-open-online" class="btn btn-accent btn-lg" type="button">
+          <span class="btn-icon">🌐</span>
+          <span class="btn-text">オンライン対戦（2〜4人）</span>
+        </button>
+
+        <div class="title-sub-actions">
+          <button id="btn-open-rules" class="btn btn-glass" type="button">⚙️ ルール設定</button>
+          <button id="btn-open-history" class="btn btn-glass" type="button">🏆 歴戦・成績</button>
+        </div>
+      </div>
+
+      <!-- 現在の有効ルールプレビュー -->
+      <div class="title-rule-preview" id="title-rule-preview" role="button" tabindex="0">
+        <span class="preview-label">現在のルール：</span>
+        <div id="title-rule-chips" class="rule-chips-inline"></div>
+      </div>
+    </div>
+
+    <div class="corner-version">v1.0</div>
+  </section>
+
+  <!-- ======================================================== -->
+  <!-- オンラインロビー画面 -->
+  <!-- ======================================================== -->
+  <section id="lobby-screen" class="screen">
+    <div class="lobby-wrap">
+      <header class="lobby-header">
+        <button id="btn-lobby-back" class="btn-icon-circle" type="button" aria-label="戻る">←</button>
+        <h2>🌐 オンライン対戦</h2>
+        <button id="btn-online-reset" class="btn-chip btn-danger-soft" type="button">🔄 通信リセット</button>
+      </header>
+
+      <div id="api-warning-banner" class="alert-banner hidden">
+        <strong>API_URL が未設定です</strong><br/>
+        <code>js/config.js</code> の <code>API_URL</code> に <code>gas_daifugo_code.txt</code> をデプロイしたURLを設定すると、スマホ回線・Wi-Fiの両方で2〜4人オンライン対戦が遊べます。
+      </div>
+
+      <!-- 未入室：迷わない2ボタン方式 -->
+      <div id="lobby-entry-view" class="lobby-entry">
+        <div class="card-panel">
+          <p class="lobby-guide">友達とリアルタイム対戦！ホストが部屋を作り、4桁の部屋番号を共有して参加します。</p>
+          <button id="btn-create-room" class="btn btn-primary btn-lg" type="button">
+            👑 部屋をつくる（ホスト）
+          </button>
+
+          <div class="divider-label">または</div>
+
+          <div class="join-row">
+            <input id="join-room-input" type="text" inputmode="numeric" maxlength="6" placeholder="部屋番号（例: 4829）" autocomplete="off" />
+            <button id="btn-join-room" class="btn btn-accent" type="button">
+              🙋 部屋に入る（参加者）
+            </button>
+          </div>
+          <p id="lobby-status-msg" class="status-msg"></p>
+        </div>
+      </div>
+
+      <!-- 入室済み：待機ロビー -->
+      <div id="lobby-room-view" class="lobby-room hidden">
+        <div class="card-panel room-code-card">
+          <div class="room-code-left">
+            <span class="room-code-label">部屋番号</span>
+            <span id="lobby-room-code" class="room-code-val">----</span>
+          </div>
+          <button id="btn-copy-room-code" class="btn btn-glass btn-sm" type="button">📋 コピー</button>
+        </div>
+
+        <div class="card-panel">
+          <div class="panel-header-row">
+            <span class="panel-title">参加メンバー（<span id="lobby-member-count">1</span>/4人）</span>
+            <span id="lobby-sync-dot" class="sync-badge">● 同期中</span>
+          </div>
+          <ul id="lobby-members-list" class="members-list"></ul>
+        </div>
+
+        <!-- ホスト専用：空き席CPU埋め＆ルール設定 -->
+        <div id="lobby-host-controls" class="card-panel hidden">
+          <div class="panel-header-row">
+            <span class="panel-title">ホスト設定</span>
+            <button id="btn-lobby-edit-rules" class="btn-chip" type="button">⚙️ ルール変更</button>
+          </div>
+          <div class="host-option-row">
+            <label class="toggle-label">
+              <input id="lobby-fill-cpu" type="checkbox" checked />
+              <span>空き席をCPUで埋めて4人戦にする</span>
+            </label>
+          </div>
+          <div id="lobby-cpu-lv-row" class="lv-slider-row">
+            <span class="small-label">補充CPU強さ:</span>
+            <input id="lobby-cpu-slider" type="range" min="1" max="10" value="5" />
+            <span id="lobby-cpu-badge" class="lv-pill">Lv.5</span>
+          </div>
+          <button id="btn-lobby-start-game" class="btn btn-primary btn-lg" type="button">
+            ▶ 対戦スタート！
+          </button>
+        </div>
+
+        <!-- 適用ルール表示（ホスト・ゲスト共通リアルタイム反映） -->
+        <div class="card-panel">
+          <div class="panel-header-row">
+            <span class="panel-title">適用ルール</span>
+            <button id="btn-lobby-view-rules" class="btn-chip" type="button">📋 詳細</button>
+          </div>
+          <div id="lobby-rule-chips" class="rule-chips-inline"></div>
+        </div>
+
+        <button id="btn-leave-room" class="btn btn-glass btn-full" type="button">部屋から退出する</button>
+      </div>
+    </div>
+    <div class="corner-version">v1.0</div>
+  </section>
+
+  <!-- ======================================================== -->
+  <!-- 対戦画面（『ハマる 大富豪』風レイアウト） -->
+  <!-- ======================================================== -->
+  <section id="game-screen" class="screen">
+    <!-- 最上部バー：ルール確認＋有効ルールチップ一覧＋ラウンド＆音量 -->
+    <header class="game-topbar">
+      <button id="btn-ingame-rules" class="btn-topbar-rule" type="button">📋 ルール確認</button>
+      <div id="ingame-rule-chips" class="topbar-rule-strip" role="button" tabindex="0" title="タップでルール詳細を表示"></div>
+      <div class="topbar-right">
+        <span id="round-badge" class="round-pill">第1戦</span>
+        <button id="btn-sound-toggle" class="btn-topbar-icon" type="button" aria-label="効果音切替">🔊</button>
+      </div>
+    </header>
+
+    <!-- 盤面エリア -->
+    <main class="table-arena">
+      <!-- 上の対戦相手 -->
+      <div id="seat-top" class="opponent-seat seat-top"></div>
+
+      <!-- 中段：左相手 ＋ 中央フィールド ＋ 右相手 -->
+      <div class="arena-middle">
+        <div id="seat-left" class="opponent-seat seat-left"></div>
+
+        <div class="center-field">
+          <!-- 発動中の状態バッジ（革命中・しばり・11バック・リバース） -->
+          <div id="status-badges" class="status-badges"></div>
+
+          <!-- 場に出されたカード -->
+          <div id="table-pile" class="table-pile">
+            <div class="table-empty-hint">場が流れました</div>
+          </div>
+
+          <!-- 現在のターン・特殊ガイドバナー -->
+          <div id="turn-banner" class="turn-banner">ゲーム開始</div>
+        </div>
+
+        <div id="seat-right" class="opponent-seat seat-right"></div>
+      </div>
+
+      <!-- 自分の情報＆操作バー＆手札 -->
+      <div class="player-zone">
+        <!-- 特殊選択バー（カード交換・7渡し・10捨て・4止め用） -->
+        <div id="special-action-bar" class="special-action-bar hidden">
+          <div id="special-action-text" class="special-action-text"></div>
+          <div class="special-action-btns">
+            <button id="btn-special-confirm" class="btn btn-gold btn-sm" type="button" disabled>決定</button>
+            <button id="btn-special-pass" class="btn btn-glass btn-sm hidden" type="button">パス（止めない）</button>
+          </div>
+        </div>
+
+        <!-- 自分のステータス＆出す／パスボタン -->
+        <div class="my-controls-row">
+          <div id="my-info-plate" class="my-info-plate"></div>
+
+          <div id="normal-action-btns" class="action-buttons">
+            <button id="btn-clear-select" class="btn-action-sub" type="button" title="選択解除">✕</button>
+            <button id="btn-pass" class="btn-action btn-pass" type="button" disabled>パス</button>
+            <button id="btn-play" class="btn-action btn-play" type="button" disabled>出す</button>
+          </div>
+        </div>
+
+        <!-- 自分の扇状手札（5:7 大きめトランプ） -->
+        <div id="my-hand" class="my-hand" aria-label="自分の手札"></div>
+      </div>
+    </main>
+
+    <!-- 左下：ポーズ／メニューボタン -->
+    <button id="btn-pause" class="fab-corner fab-left" type="button" aria-label="メニュー">||</button>
+
+    <!-- 右下：CPU進行速度切替ボタン ＋ バージョン -->
+    <div class="fab-right-group">
+      <button id="btn-speed" class="fab-speed" type="button">標準 1x</button>
+      <span class="game-version">v1.0</span>
+    </div>
+
+    <!-- 演出カットインオーバーレイ -->
+    <div id="cutin-overlay" class="cutin-overlay hidden" aria-live="polite">
+      <div id="cutin-banner" class="cutin-banner">
+        <div id="cutin-icon" class="cutin-icon">🔥</div>
+        <div id="cutin-title" class="cutin-title">革命！！</div>
+        <div id="cutin-sub" class="cutin-sub"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================== -->
+  <!-- モーダル群 -->
+  <!-- ======================================================== -->
+
+  <!-- 1. ローカルルール設定モーダル -->
+  <div id="modal-rule-config" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet modal-lg">
+      <div class="modal-header">
+        <h3>⚙️ ローカルルール設定</h3>
+        <button class="modal-close" data-close="modal-rule-config" type="button">✕</button>
+      </div>
+      <div class="preset-bar">
+        <button class="btn-preset" data-preset="standard" type="button">⭐ おすすめ標準</button>
+        <button class="btn-preset" data-preset="official" type="button">👑 連盟公式風</button>
+        <button class="btn-preset" data-preset="chaos" type="button">🔥 ハチャメチャ全盛り</button>
+      </div>
+      <div id="rule-config-list" class="modal-scroll-list"></div>
+      <div class="modal-footer">
+        <button id="btn-save-rules" class="btn btn-primary btn-full" type="button">このルールで決定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. ルール確認モーダル（対戦中／ロビー用） -->
+  <div id="modal-rule-view" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3>📋 現在の適用ルール</h3>
+        <button class="modal-close" data-close="modal-rule-view" type="button">✕</button>
+      </div>
+      <div id="rule-view-list" class="modal-scroll-list"></div>
+      <div class="modal-footer">
+        <button class="btn btn-glass btn-full" data-close="modal-rule-view" type="button">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. 12ボンバー数字選択モーダル -->
+  <div id="modal-bomber" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet modal-sm">
+      <div class="modal-header">
+        <h3>💣 12ボンバー</h3>
+      </div>
+      <p id="bomber-desc" class="modal-desc">全員の手札から消去する数字を選んでください</p>
+      <div id="bomber-rank-grid" class="bomber-grid"></div>
+      <div class="modal-footer">
+        <button id="btn-bomber-confirm" class="btn btn-danger btn-full" type="button" disabled>💣 爆破する！</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. ポーズ／メニューモーダル -->
+  <div id="modal-pause" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet modal-sm">
+      <div class="modal-header">
+        <h3>⏸ メニュー</h3>
+        <button class="modal-close" data-close="modal-pause" type="button">✕</button>
+      </div>
+      <div class="pause-actions">
+        <button class="btn btn-primary btn-full" data-close="modal-pause" type="button">▶ 対戦に戻る</button>
+        <button id="btn-pause-rules" class="btn btn-glass btn-full" type="button">📋 ルール確認</button>
+        <button id="btn-pause-restart" class="btn btn-glass btn-full" type="button">🔄 この試合をやり直す</button>
+        <button id="btn-pause-reset-rank" class="btn btn-glass btn-full" type="button">♻️ 階級リセットして最初から</button>
+        <button id="btn-pause-title" class="btn btn-danger-soft btn-full" type="button">🏠 タイトル画面へ戻る</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. 試合結果モーダル -->
+  <div id="modal-result" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="result-title">🏆 第1戦 結果</h3>
+      </div>
+      <div id="result-rankings" class="result-list"></div>
+      <p id="result-note" class="result-note"></p>
+      <div class="modal-footer result-footer">
+        <button id="btn-next-round" class="btn btn-primary btn-full" type="button">▶ 次の試合へ（階級引継ぎ）</button>
+        <div class="result-sub-btns">
+          <button id="btn-result-reset-rank" class="btn btn-glass" type="button">♻️ 階級リセット</button>
+          <button id="btn-result-history" class="btn btn-glass" type="button">🏆 歴戦を見る</button>
+          <button id="btn-result-title" class="btn btn-glass" type="button">🏠 タイトル</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. 歴戦100戦＆成績モーダル -->
+  <div id="modal-history" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet modal-lg">
+      <div class="modal-header">
+        <h3>🏆 歴戦・成績（最新100戦）</h3>
+        <button class="modal-close" data-close="modal-history" type="button">✕</button>
+      </div>
+      <div id="stats-summary" class="stats-grid"></div>
+      <div class="history-source-row">
+        <span id="history-source-badge" class="small-badge">ローカル保存</span>
+        <button id="btn-refresh-history" class="btn-chip" type="button">🔄 更新</button>
+      </div>
+      <div id="history-list" class="modal-scroll-list"></div>
+      <div class="modal-footer">
+        <button class="btn btn-glass btn-full" data-close="modal-history" type="button">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- トースト通知 -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- スクリプト読込 -->
+  <script src="js/config.js"></script>
+  <script src="js/sound.js"></script>
+  <script src="js/engine.js"></script>
+  <script src="js/ai.js"></script>
+  <script src="js/online.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

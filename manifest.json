@@ -1,0 +1,30 @@
+{
+  "name": "大富豪 - 完全カスタム＆10段階CPU・オンライン対戦",
+  "short_name": "大富豪",
+  "description": "1人CPU対戦（強さ10段階）＆2〜4人オンライン対戦＋完全カスタムルール対応の大富豪アプリ",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#07422e",
+  "theme_color": "#0d6e4c",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

@@ -1,0 +1,411 @@
+/**
+ * =====================================================================
+ * 大富豪 PWA 専用バックエンド（Google Apps Script / コード.gs）
+ * ---------------------------------------------------------------------
+ * 機能：
+ *  1. 2〜4人オンライン対戦（CacheService.getScriptCache() による高速ルーム通信）
+ *     - df_create / df_join / df_rule / df_start / df_action / df_state / df_leave / df_reset
+ *     - 各プレイヤーには自分の手札のみ返却し、相手の手札は非公開（handCountのみ）
+ *  2. 歴戦100戦の共有保存（スプレッドシート「対戦履歴」シート）
+ *     - df_history_save / df_history_list
+ *     - LockService による排他制御＆matchIdでの重複保存防止・最新100戦自動維持
+ *
+ * 【セットアップ手順】
+ *  1. Googleスプレッドシートを新規作成し、「拡張機能」→「Apps Script」を開く
+ *  2. コード.gs の中身をすべて消して、このファイルの内容をそのまま貼り付けて保存
+ *  3. 右上「デプロイ」→「新しいデプロイ」→ 種類「ウェブアプリ」を選択
+ *     - 次のユーザーとして実行：「自分」
+ *     - アクセスできるユーザー：「全員」
+ *  4. 発行されたウェブアプリURLを、フロントエンドの js/config.js の
+ *     const API_URL = 'ここに貼り付け'; に設定して GitHub Pages へ公開！
+ * =====================================================================
+ */
+
+const ROOM_TTL_SEC = 21600; // 6時間（CacheService上限）
+const HISTORY_SHEET_NAME = '対戦履歴';
+const MAX_HISTORY_ROWS = 100;
+
+function doGet(e) {
+  return jsonOut({
+    ok: true,
+    service: 'daifugo-pwa-backend',
+    version: 'v1.0',
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function doPost(e) {
+  let req = {};
+  try {
+    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    req = JSON.parse(raw);
+  } catch (err) {
+    return jsonOut({ ok: false, error: 'JSON解析エラー: ' + err.message });
+  }
+
+  const action = String(req.action || '');
+  try {
+    switch (action) {
+      case 'df_create':       return jsonOut(handleCreate(req));
+      case 'df_join':         return jsonOut(handleJoin(req));
+      case 'df_rule':         return jsonOut(handleRule(req));
+      case 'df_start':        return jsonOut(handleStart(req));
+      case 'df_action':       return jsonOut(handleAction(req));
+      case 'df_state':        return jsonOut(handleState(req));
+      case 'df_leave':        return jsonOut(handleLeave(req));
+      case 'df_reset':        return jsonOut(handleReset(req));
+      case 'df_history_save': return jsonOut(handleHistorySave(req));
+      case 'df_history_list': return jsonOut(handleHistoryList());
+      default:
+        return jsonOut({ ok: false, error: '未対応のactionです: ' + action });
+    }
+  } catch (err) {
+    return jsonOut({ ok: false, error: 'サーバーエラー: ' + err.message });
+  }
+}
+
+function jsonOut(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// =====================================================================
+// ルームキャッシュ操作ヘルパ（LockService排他）
+// =====================================================================
+function roomCacheKey(roomId) {
+  return 'df_room_' + String(roomId || '').trim().toUpperCase();
+}
+
+function getRoom(roomId) {
+  const cache = CacheService.getScriptCache();
+  const raw = cache.get(roomCacheKey(roomId));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveRoom(room) {
+  const cache = CacheService.getScriptCache();
+  room.updatedAt = Date.now();
+  cache.put(roomCacheKey(room.roomId), JSON.stringify(room), ROOM_TTL_SEC);
+}
+
+function deleteRoom(roomId) {
+  CacheService.getScriptCache().remove(roomCacheKey(roomId));
+}
+
+function withLock(fn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function genRoomCode() {
+  for (let i = 0; i < 20; i++) {
+    const code = String(Math.floor(1000 + Math.random() * 9000));
+    if (!getRoom(code)) return code;
+  }
+  return String(Math.floor(10000 + Math.random() * 89999));
+}
+
+function genPlayerId() {
+  return 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+}
+
+/**
+ * ゲストへ返すゲーム状態をサニタイズ（相手の手札を完全非公開にし、枚数のみ送信）
+ */
+function sanitizeGameStateForPlayer(fullState, playerId) {
+  if (!fullState) return null;
+  const copy = JSON.parse(JSON.stringify(fullState));
+  if (Array.isArray(copy.players)) {
+    copy.players = copy.players.map(function (p) {
+      const count = Array.isArray(p.hand) ? p.hand.length : (p.handCount || 0);
+      p.handCount = count;
+      if (p.id !== playerId) {
+        p.hand = [];
+      }
+      return p;
+    });
+  }
+  // カード交換の受領札も本人以外には隠す
+  if (Array.isArray(copy.pendingExchanges)) {
+    copy.pendingExchanges = copy.pendingExchanges.map(function (ex) {
+      const highP = fullState.players && fullState.players[ex.highIdx];
+      if (!highP || highP.id !== playerId) {
+        ex.receivedCards = [];
+        ex.givenCards = [];
+      }
+      return ex;
+    });
+  }
+  return copy;
+}
+
+function publicRoomSummary(room) {
+  return {
+    roomId: room.roomId,
+    hostId: room.hostId,
+    status: room.status,
+    members: room.members,
+    rules: room.rules,
+    lobbyOptions: room.lobbyOptions,
+    updatedAt: room.updatedAt,
+  };
+}
+
+// =====================================================================
+// オンライン対戦エンドポイント
+// =====================================================================
+
+function handleCreate(req) {
+  return withLock(function () {
+    const roomId = genRoomCode();
+    const playerId = genPlayerId();
+    const name = String(req.playerName || 'ホスト').slice(0, 12);
+    const room = {
+      roomId: roomId,
+      hostId: playerId,
+      status: 'waiting',
+      members: [{ id: playerId, name: name, joinedAt: Date.now() }],
+      rules: req.rules || {},
+      lobbyOptions: req.lobbyOptions || { fillWithCpu: true, cpuLevel: 5 },
+      gameState: null,
+      pendingMoves: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    saveRoom(room);
+    return { ok: true, roomId: roomId, playerId: playerId, room: publicRoomSummary(room) };
+  });
+}
+
+function handleJoin(req) {
+  return withLock(function () {
+    const roomId = String(req.roomId || '').trim().toUpperCase();
+    const room = getRoom(roomId);
+    if (!room) {
+      return { ok: false, error: '部屋が見つかりません（番号を確認してください）' };
+    }
+    if (room.status !== 'waiting') {
+      return { ok: false, error: 'この部屋はすでに対戦中です' };
+    }
+    if (room.members.length >= 4) {
+      return { ok: false, error: 'この部屋は満員（4人）です' };
+    }
+    const playerId = genPlayerId();
+    const name = String(req.playerName || 'ゲスト').slice(0, 12);
+    room.members.push({ id: playerId, name: name, joinedAt: Date.now() });
+    saveRoom(room);
+    return { ok: true, roomId: roomId, playerId: playerId, room: publicRoomSummary(room) };
+  });
+}
+
+function handleRule(req) {
+  return withLock(function () {
+    const room = getRoom(req.roomId);
+    if (!room) return { ok: false, error: '部屋が見つかりません' };
+    if (room.hostId !== req.playerId) return { ok: false, error: 'ホストのみ変更できます' };
+    if (req.rules) room.rules = req.rules;
+    if (req.lobbyOptions) room.lobbyOptions = req.lobbyOptions;
+    saveRoom(room);
+    return { ok: true, room: publicRoomSummary(room) };
+  });
+}
+
+function handleStart(req) {
+  return withLock(function () {
+    const room = getRoom(req.roomId);
+    if (!room) return { ok: false, error: '部屋が見つかりません' };
+    if (room.hostId !== req.playerId) return { ok: false, error: 'ホストのみ開始できます' };
+    room.status = 'playing';
+    room.gameState = req.gameState || null;
+    room.pendingMoves = [];
+    saveRoom(room);
+    return { ok: true, room: publicRoomSummary(room) };
+  });
+}
+
+function handleAction(req) {
+  return withLock(function () {
+    const room = getRoom(req.roomId);
+    if (!room) return { ok: false, error: '部屋が見つかりません' };
+
+    // ホストからの権威盤面同期
+    if (req.syncState && room.hostId === req.playerId) {
+      room.gameState = req.syncState;
+      if (Array.isArray(req.processedMoveIds) && req.processedMoveIds.length > 0) {
+        const doneSet = {};
+        req.processedMoveIds.forEach(function (id) { doneSet[id] = true; });
+        room.pendingMoves = (room.pendingMoves || []).filter(function (m) {
+          return !doneSet[m.moveId];
+        });
+      }
+      saveRoom(room);
+      return { ok: true };
+    }
+
+    // ゲストからのアクション送信
+    if (req.move) {
+      room.pendingMoves = room.pendingMoves || [];
+      const exists = room.pendingMoves.some(function (m) { return m.moveId === req.move.moveId; });
+      if (!exists) {
+        req.move.playerId = req.playerId;
+        room.pendingMoves.push(req.move);
+        if (room.pendingMoves.length > 30) {
+          room.pendingMoves = room.pendingMoves.slice(-30);
+        }
+        saveRoom(room);
+      }
+      return { ok: true };
+    }
+
+    return { ok: false, error: '無効なアクションリクエストです' };
+  });
+}
+
+function handleState(req) {
+  const room = getRoom(req.roomId);
+  if (!room) {
+    return { ok: false, error: '部屋が終了したか見つかりません' };
+  }
+  const isHost = room.hostId === req.playerId;
+  const resp = {
+    ok: true,
+    room: publicRoomSummary(room),
+  };
+  if (room.status === 'playing') {
+    if (isHost) {
+      resp.pendingMoves = room.pendingMoves || [];
+    } else {
+      resp.gameState = sanitizeGameStateForPlayer(room.gameState, req.playerId);
+    }
+  }
+  return resp;
+}
+
+function handleLeave(req) {
+  return withLock(function () {
+    const room = getRoom(req.roomId);
+    if (!room) return { ok: true };
+    room.members = (room.members || []).filter(function (m) { return m.id !== req.playerId; });
+    if (room.members.length === 0 || room.hostId === req.playerId) {
+      deleteRoom(room.roomId);
+    } else {
+      saveRoom(room);
+    }
+    return { ok: true };
+  });
+}
+
+function handleReset(req) {
+  return withLock(function () {
+    if (req.roomId) {
+      const room = getRoom(req.roomId);
+      if (room && room.hostId === req.playerId) {
+        deleteRoom(room.roomId);
+      }
+    }
+    return { ok: true };
+  });
+}
+
+// =====================================================================
+// 歴戦100戦保存（スプレッドシート「対戦履歴」シート・LockService重複防止）
+// =====================================================================
+
+function getOrCreateHistorySheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(HISTORY_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(HISTORY_SHEET_NAME);
+    sheet.appendRow([
+      'matchId', '日時', 'モード', '勝者', '順位・階級JSON', '採用ルール要約', '記録者', '記録者階級'
+    ]);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function handleHistorySave(req) {
+  const rec = req.record;
+  if (!rec || !rec.matchId) {
+    return { ok: false, error: 'record.matchId が必要です' };
+  }
+
+  return withLock(function () {
+    const sheet = getOrCreateHistorySheet();
+    const lastRow = sheet.getLastRow();
+
+    // matchId で重複保存チェック
+    if (lastRow >= 2) {
+      const existingIds = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      for (let i = 0; i < existingIds.length; i++) {
+        if (String(existingIds[i][0]) === String(rec.matchId)) {
+          return { ok: true, duplicate: true };
+        }
+      }
+    }
+
+    // 先頭（2行目）に最新記録を挿入
+    sheet.insertRowBefore(2);
+    sheet.getRange(2, 1, 1, 8).setValues([[
+      String(rec.matchId),
+      String(rec.playedAt || ''),
+      String(rec.mode || ''),
+      String(rec.winner || ''),
+      JSON.stringify(rec.rankings || []),
+      String(rec.rulesSummary || ''),
+      String(rec.myName || ''),
+      String(rec.myRank || ''),
+    ]]);
+
+    // 最新100戦を超えた古い行を削除（ヘッダ1行 + データ100行 = 計101行）
+    const totalRows = sheet.getLastRow();
+    if (totalRows > MAX_HISTORY_ROWS + 1) {
+      sheet.deleteRows(MAX_HISTORY_ROWS + 2, totalRows - (MAX_HISTORY_ROWS + 1));
+    }
+
+    return { ok: true };
+  });
+}
+
+function handleHistoryList() {
+  const sheet = getOrCreateHistorySheet();
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) {
+    return { ok: true, records: [] };
+  }
+
+  const numRows = Math.min(MAX_HISTORY_ROWS, lastRow - 1);
+  const values = sheet.getRange(2, 1, numRows, 8).getValues();
+  const records = [];
+
+  for (let i = 0; i < values.length; i++) {
+    const row = values[i];
+    let rankings = [];
+    try {
+      rankings = JSON.parse(row[4] || '[]');
+    } catch (_) {}
+    records.push({
+      matchId: String(row[0] || ''),
+      playedAt: String(row[1] || ''),
+      mode: String(row[2] || ''),
+      winner: String(row[3] || ''),
+      rankings: rankings,
+      rulesSummary: String(row[5] || ''),
+      myName: String(row[6] || ''),
+      myRank: String(row[7] || ''),
+    });
+  }
+
+  return { ok: true, records: records };
+}
