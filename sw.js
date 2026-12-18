@@ -1,20 +1,20 @@
 /**
- * 大富豪 PWA Service Worker (v1.0)
+ * 大富豪 PWA Service Worker (v1.1)
  * skipWaiting() / clients.claim() 対応・GAS通信はキャッシュ除外
  */
 
-const CACHE_NAME = 'daifugo-pwa-v1.0';
+const CACHE_NAME = 'daifugo-pwa-v1.1';
 const STATIC_ASSETS = [
   './',
   './index.html',
-  './styles.css',
+  './styles.css?v=1.1',
   './manifest.json',
-  './js/config.js',
-  './js/sound.js',
-  './js/engine.js',
-  './js/ai.js',
-  './js/online.js',
-  './js/app.js',
+  './js/config.js?v=1.1',
+  './js/sound.js?v=1.1',
+  './js/engine.js?v=1.1',
+  './js/ai.js?v=1.1',
+  './js/online.js?v=1.1',
+  './js/app.js?v=1.1',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/apple-touch-icon.png',

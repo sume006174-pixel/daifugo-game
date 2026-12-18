@@ -29,6 +29,9 @@
   let cutinTimer = null;
   let toastTimer = null;
   let lastRenderedEventSeq = 0;
+  let lastAnimatedPlaySeq = -1;
+  let lastSeenRecentEventSeq = 0;
+  let mergedRecentEvents = [];
 
   // オンライン用
   let lobbyOptions = { fillWithCpu: true, cpuLevel: 5 };
@@ -96,6 +99,7 @@
   function loadSavedSpeed() {
     try {
       const s = JSON.parse(localStorage.getItem(STORAGE_KEYS.SETTINGS) || '{}');
+      if (s.speed === 'turbo') return 'fast';
       if (s.speed && SPEED_PRESETS[s.speed]) return s.speed;
     } catch (_) {}
     return 'normal';
@@ -388,6 +392,9 @@
     selectedCardIds.clear();
     bomberSelectedRanks.clear();
     lastRenderedEventSeq = 0;
+    lastAnimatedPlaySeq = -1;
+    lastSeenRecentEventSeq = 0;
+    mergedRecentEvents = [];
     roundRecordedKey = '';
 
     // CPUのカード交換を自動実行
@@ -398,7 +405,7 @@
     closeModal('modal-pause');
     renderGame();
     processGameEvents();
-    scheduleNextAiIfNeeded();
+    scheduleNextStep();
   }
 
   function autoResolveCpuExchanges(state) {
@@ -422,37 +429,62 @@
 
   function getSpeedMs(kind = 'play') {
     const preset = SPEED_PRESETS[speedKey] || SPEED_PRESETS.normal;
-    return kind === 'clear' ? preset.passClearMs : preset.delayMs;
+    if (kind === 'clear') return preset.clearHoldMs;
+    if (kind === 'pass') return preset.passMs;
+    if (kind === 'special') return preset.specialMs;
+    return preset.playMs;
   }
 
   /**
-   * 現在の手番がCPUなら思考タイマーを予約（ローカル＆オンラインホスト共通）
+   * 次の自動進行（場流し見せ間ホールド または CPU手番）をスケジュール
+   * オンラインホスト時は GAS保存完了後に 1.2秒（場流し時 1.5秒）の同期ウェイトを必ず挟む
    */
-  function scheduleNextAiIfNeeded() {
+  function scheduleNextStep() {
     stopCpuTimer();
     if (!gameState || gameState.phase === 'roundOver') return;
-    if (gameMode === 'online' && !OnlineManager.getSession().isHost) return;
+    const isOnlineHost = gameMode === 'online' && OnlineManager.getSession().isHost;
+    if (gameMode === 'online' && !isOnlineHost) return;
 
-    // 交換フェーズでCPUが残っていれば即解決
+    // 1. 場流し直前の「見せ間（clearing）」ホールド
+    if (gameState.phase === 'clearing') {
+      const holdMs = isOnlineHost
+        ? ONLINE_TIMINGS.HOST_CLEAR_HOLD_MS
+        : getSpeedMs('clear');
+      cpuTimer = setTimeout(() => {
+        if (!gameState || gameState.phase !== 'clearing') return;
+        const r = E.finalizeClear(gameState);
+        if (r.ok) {
+          SoundFX.clearTable();
+          afterStateMutation();
+        }
+      }, holdMs);
+      return;
+    }
+
+    // 2. 交換フェーズでCPUが残っていれば即解決
     if (gameState.phase === 'exchange') {
       autoResolveCpuExchanges(gameState);
       if (gameState.phase === 'exchange') return;
     }
 
+    // 3. 現在の手番がCPUなら思考ウェイト後に実行
     const actorIdx = gameState.phase === 'fourDome'
       ? gameState.fourDomeTarget
       : gameState.currentTurn;
     const actor = gameState.players[actorIdx];
     if (!actor || !actor.isCpu) return;
 
-    const delay = getSpeedMs('play');
+    const delay = isOnlineHost
+      ? ONLINE_TIMINGS.HOST_STEP_WAIT_MS
+      : getSpeedMs(gameState.lastActionKind || 'play');
+
     cpuTimer = setTimeout(() => {
       executeCpuStep(actorIdx);
     }, delay);
   }
 
   function executeCpuStep(actorIdx) {
-    if (!gameState || gameState.phase === 'roundOver') return;
+    if (!gameState || gameState.phase === 'roundOver' || gameState.phase === 'clearing') return;
     const actor = gameState.players[actorIdx];
     if (!actor || !actor.isCpu) return;
 
@@ -483,21 +515,33 @@
   }
 
   /**
-   * 状態変化後の共通処理（描画・イベント演出・オンライン同期・次CPU予約・結果記録）
+   * 状態変化後の共通処理（描画・イベント演出・オンライン確定同期・次ステップ予約・結果記録）
    */
-  function afterStateMutation(processedMoveIds = []) {
+  async function afterStateMutation(processedMoveIds = []) {
+    stopCpuTimer();
     selectedCardIds.clear();
     renderGame();
     processGameEvents();
 
-    if (gameMode === 'online' && OnlineManager.getSession().isHost) {
-      pushHostStateToServer(processedMoveIds);
+    const isOnlineHost = gameMode === 'online' && OnlineManager.getSession().isHost;
+    if (isOnlineHost) {
+      // GAS保存が完了してから次ステップの1.2秒/1.5秒ウェイトを開始（ホスト先行暴走を防止）
+      const syncRes = await pushHostStateToServer(processedMoveIds);
+      if (!gameState) return;
+      // 同期レスポンスに新規のゲストアクションが同梱されていたら即反映
+      if (syncRes && syncRes.ok && Array.isArray(syncRes.pendingMoves) && syncRes.pendingMoves.length > 0) {
+        const applied = drainPendingGuestMovesOnHost(syncRes.pendingMoves);
+        if (applied.changed) {
+          afterStateMutation(applied.processedIds);
+          return;
+        }
+      }
     }
 
     if (gameState.phase === 'roundOver') {
       handleRoundOver();
     } else {
-      scheduleNextAiIfNeeded();
+      scheduleNextStep();
     }
   }
 
@@ -505,7 +549,8 @@
   // 人間プレイヤーのアクション実行
   // ============================================================
   async function handleHumanPlay() {
-    if (!gameState) return;
+    if (!gameState || gameState.phase === 'clearing') return;
+    if (gameMode === 'online' && OnlineManager.getSession().isHost && hostSyncing) return;
     SoundFX.unlock();
     const myIdx = getMyIndex();
     const ids = Array.from(selectedCardIds);
@@ -536,7 +581,8 @@
   }
 
   async function handleHumanPass() {
-    if (!gameState) return;
+    if (!gameState || gameState.phase === 'clearing') return;
+    if (gameMode === 'online' && OnlineManager.getSession().isHost && hostSyncing) return;
     SoundFX.unlock();
     const myIdx = getMyIndex();
 
@@ -623,22 +669,90 @@
   // ============================================================
   // 盤面レンダリング
   // ============================================================
+  function getSeatMap() {
+    const myIdx = getMyIndex();
+    const n = gameState ? gameState.players.length : 4;
+    const seatMap = { left: null, top: null, right: null };
+    if (n === 2) {
+      seatMap.top = (myIdx + 1) % 2;
+    } else if (n === 3) {
+      seatMap.left = (myIdx + 1) % 3;
+      seatMap.right = (myIdx + 2) % 3;
+    } else {
+      seatMap.left = (myIdx + 1) % 4;
+      seatMap.top = (myIdx + 2) % 4;
+      seatMap.right = (myIdx + 3) % 4;
+    }
+    return seatMap;
+  }
+
+  function getSeatPositionForPlayer(playerIdx) {
+    if (playerIdx === getMyIndex()) return 'bottom';
+    const seatMap = getSeatMap();
+    if (seatMap.left === playerIdx) return 'left';
+    if (seatMap.top === playerIdx) return 'top';
+    if (seatMap.right === playerIdx) return 'right';
+    return 'bottom';
+  }
+
+  function syncMergedRecentEvents(incomingEvents) {
+    if (!Array.isArray(incomingEvents) || incomingEvents.length === 0) return;
+    const bySeq = new Map();
+    for (const ev of mergedRecentEvents) bySeq.set(ev.seq, ev);
+    for (const ev of incomingEvents) {
+      if (ev && typeof ev.seq === 'number') {
+        bySeq.set(ev.seq, ev);
+        if (ev.seq > lastSeenRecentEventSeq) {
+          lastSeenRecentEventSeq = ev.seq;
+        }
+      }
+    }
+    mergedRecentEvents = Array.from(bySeq.values())
+      .sort((a, b) => a.seq - b.seq)
+      .slice(-5);
+  }
+
+  function renderActionLog() {
+    const bar = $('action-log-bar');
+    if (!bar) return;
+    if (gameState && Array.isArray(gameState.recentEvents)) {
+      syncMergedRecentEvents(gameState.recentEvents);
+    }
+    const lastTwo = mergedRecentEvents.slice(-2);
+    const prev = lastTwo.length >= 2 ? lastTwo[0] : null;
+    const latest = lastTwo.length >= 1 ? lastTwo[lastTwo.length - 1] : null;
+
+    const clsFor = (ev) => {
+      if (!ev) return '';
+      if (ev.type === 'clear') return 'log-clear';
+      if (ev.type === 'special') return 'log-special';
+      if (ev.type === 'pass') return 'log-pass';
+      return 'log-play';
+    };
+
+    bar.innerHTML = `
+      <div class="action-log-line is-prev ${clsFor(prev)}">${prev ? escapeHtml(prev.text) : ''}</div>
+      <div class="action-log-line is-latest ${clsFor(latest)}">${latest ? escapeHtml(latest.text) : 'ゲーム開始'}</div>
+    `;
+  }
+
   function renderGame() {
     if (!gameState) return;
 
     applyAtmosphereTheme();
 
-    // トップバー
+    // トップバー & 直近アクションログ（2行常時表示）
     $('round-badge').textContent = `第${gameState.roundNumber}戦`;
     renderRuleChips($('ingame-rule-chips'), gameState.rules);
+    renderActionLog();
 
-    // 対戦相手シート（自分の席を基準に反時計/時計回りに配置）
+    // 対戦相手シート（自分の席を基準に配置）
     renderOpponents();
 
     // 発動中状態バッジ
     renderStatusBadges();
 
-    // 中央の場カード
+    // 中央の場カード＋誰が出したかラベル＋場流しホールドバナー
     renderTablePile();
 
     // ターン案内・特殊選択バー
@@ -652,21 +766,7 @@
   }
 
   function renderOpponents() {
-    const myIdx = getMyIndex();
-    const n = gameState.players.length;
-
-    // 人数別の席マッピング（左・上・右）
-    const seatMap = { left: null, top: null, right: null };
-    if (n === 2) {
-      seatMap.top = (myIdx + 1) % 2;
-    } else if (n === 3) {
-      seatMap.left = (myIdx + 1) % 3;
-      seatMap.right = (myIdx + 2) % 3;
-    } else {
-      seatMap.left = (myIdx + 1) % 4;
-      seatMap.top = (myIdx + 2) % 4;
-      seatMap.right = (myIdx + 3) % 4;
-    }
+    const seatMap = getSeatMap();
 
     for (const [pos, pIdx] of Object.entries(seatMap)) {
       const container = $(`seat-${pos}`);
@@ -704,8 +804,9 @@
         fanHtml += `<span class="mini-card-back" style="transform:rotate(${rot}deg)"></span>`;
       }
 
+      const isPassSpeech = p.lastSpeech === 'パス';
       const speechHtml = p.lastSpeech
-        ? `<div class="opp-speech">${escapeHtml(p.lastSpeech)}</div>`
+        ? `<div class="opp-speech ${isPassSpeech ? 'is-pass' : ''}">${escapeHtml(p.lastSpeech)}</div>`
         : '';
 
       const lvTag = p.isCpu ? `<span class="opp-lv">Lv.${p.cpuLevel}</span>` : '';
@@ -756,18 +857,49 @@
 
   function renderTablePile() {
     const pileEl = $('table-pile');
+    const playedByEl = $('table-played-by');
+    const holdBannerEl = $('clear-hold-banner');
+
+    // 場流しホールドバナー
+    if (gameState.phase === 'clearing' && gameState.pendingClear) {
+      holdBannerEl.textContent = gameState.pendingClear.bannerText || '🌊 場が流れます';
+      holdBannerEl.classList.remove('hidden');
+    } else {
+      holdBannerEl.classList.add('hidden');
+    }
+
     if (!gameState.tablePile || gameState.tablePile.length === 0) {
       const rev = E.isReversed(gameState);
       pileEl.innerHTML = `<div class="table-empty-hint">${rev ? '強さ反転中：3最強 ← 2最弱' : '親：好きなカードを出せます'}</div>`;
+      playedByEl.classList.add('hidden');
+      playedByEl.textContent = '';
       return;
     }
+
+    // 誰が出したかラベルを常時表示
+    const meta = gameState.lastPlayMeta;
+    const topEntry = gameState.tablePile[gameState.tablePile.length - 1];
+    const actorName = meta?.playerName || gameState.players[topEntry?.playerIdx]?.name || '';
+    if (actorName) {
+      playedByEl.textContent = `${actorName}が出した`;
+      playedByEl.classList.remove('hidden');
+    } else {
+      playedByEl.classList.add('hidden');
+    }
+
+    // 新規プレイ時のみ、出した席から場の中央へ飛ぶアニメーションを発火
+    const playSeq = meta?.seq ?? -1;
+    const shouldAnimateFly = playSeq >= 0 && playSeq !== lastAnimatedPlaySeq;
+    if (shouldAnimateFly) lastAnimatedPlaySeq = playSeq;
+    const flySeat = getSeatPositionForPlayer(meta?.playerIdx ?? topEntry?.playerIdx ?? getMyIndex());
 
     const recent = gameState.tablePile.slice(-3);
     pileEl.innerHTML = '';
     recent.forEach((entry, idx) => {
       const isTop = idx === recent.length - 1;
       const layer = document.createElement('div');
-      layer.className = `pile-layer ${isTop ? 'is-top' : 'is-old'}`;
+      const flyClass = isTop && shouldAnimateFly ? `fly-from-${flySeat}` : '';
+      layer.className = `pile-layer ${isTop ? 'is-top' : 'is-old'} ${flyClass}`;
       const shiftX = (idx - (recent.length - 1)) * 6;
       const shiftY = (idx - (recent.length - 1)) * -4;
       const rot = isTop ? 0 : (idx % 2 === 0 ? -4 : 4);
@@ -863,6 +995,13 @@
       return;
     }
 
+    if (gameState.phase === 'clearing') {
+      const leadName = gameState.players[gameState.pendingClear?.nextLeadIdx]?.name || '';
+      banner.textContent = leadName ? `まもなく ${leadName} の親で再開…` : '場が流れます…';
+      banner.classList.remove('is-my-turn');
+      return;
+    }
+
     if (gameState.phase === 'roundOver') {
       banner.textContent = '決着！！';
       banner.classList.remove('is-my-turn');
@@ -890,6 +1029,16 @@
       <span>${escapeHtml(me.name)}</span>
       <span style="color:#fde68a">${me.hand.length}枚</span>
     `;
+
+    // 自分の吹き出し
+    const mySpeechEl = $('my-speech');
+    if (me.lastSpeech) {
+      mySpeechEl.textContent = me.lastSpeech;
+      mySpeechEl.classList.toggle('is-pass', me.lastSpeech === 'パス');
+      mySpeechEl.classList.remove('hidden');
+    } else {
+      mySpeechEl.classList.add('hidden');
+    }
 
     // 手札のソート表示（革命・11バック中も直感的に強さ順）
     const rev = E.isReversed(gameState);
@@ -1140,7 +1289,7 @@
     // アニメーション再トリガー
     banner.style.animation = 'none';
     void banner.offsetWidth;
-    const dur = speedKey === 'turbo' ? 420 : (speedKey === 'fast' ? 620 : 850);
+    const dur = speedKey === 'fast' ? 600 : (speedKey === 'slow' ? 1050 : 880);
     banner.style.animation = `cutinSlide ${dur}ms cubic-bezier(0.16, 1, 0.3, 1) forwards`;
 
     clearTimeout(cutinTimer);
@@ -1360,12 +1509,34 @@
     );
   }
 
+  function drainPendingGuestMovesOnHost(pending) {
+    let changed = false;
+    const processedIds = [];
+    for (const mv of pending) {
+      if (!mv || !mv.moveId || hostProcessedMoveIds.has(mv.moveId)) continue;
+      hostProcessedMoveIds.add(mv.moveId);
+      processedIds.push(mv.moveId);
+      if (applyGuestMoveOnHost(mv)) {
+        changed = true;
+      }
+    }
+    return { changed, processedIds };
+  }
+
   function handleOnlinePollUpdate(res) {
     const ses = OnlineManager.getSession();
     const room = res.room;
     if (!room) return;
 
     $('lobby-sync-dot').textContent = '● 同期中';
+
+    // 変化なし軽量レスポンスなら再描画をスキップ
+    if (res.unchanged) return;
+
+    // サーバー保持の直近5件イベントをマージ（取りこぼし防止）
+    if (Array.isArray(res.recentEvents) && res.recentEvents.length > 0) {
+      syncMergedRecentEvents(res.recentEvents);
+    }
 
     // ロビー待機中
     if (room.status === 'waiting') {
@@ -1382,23 +1553,17 @@
 
       if (ses.isHost) {
         // ホスト：未処理のゲストアクションがあれば権威エンジンに適用して同期
-        const pending = Array.isArray(res.pendingMoves) ? res.pendingMoves : [];
-        let changed = false;
-        const newlyProcessed = [];
-
-        for (const mv of pending) {
-          if (!mv || !mv.moveId || hostProcessedMoveIds.has(mv.moveId)) continue;
-          hostProcessedMoveIds.add(mv.moveId);
-          newlyProcessed.push(mv.moveId);
-          if (applyGuestMoveOnHost(mv)) {
-            changed = true;
-          }
+        if (gameState && gameState.phase === 'clearing') {
+          // 場流しホールド中は次ターン開始後に処理（ホールドを途中で壊さない）
+          return;
         }
+        const pending = Array.isArray(res.pendingMoves) ? res.pendingMoves : [];
+        const { changed, processedIds } = drainPendingGuestMovesOnHost(pending);
 
         if (changed) {
-          afterStateMutation(newlyProcessed);
-        } else if (newlyProcessed.length > 0) {
-          pushHostStateToServer(newlyProcessed);
+          afterStateMutation(processedIds);
+        } else if (processedIds.length > 0) {
+          pushHostStateToServer(processedIds);
         }
       } else {
         // ゲスト：サーバーからサニタイズ済みの最新盤面を受け取って描画
@@ -1406,7 +1571,15 @@
         if (srvState && (!gameState || srvState.seq !== gameState.seq || srvState.roundNumber !== gameState.roundNumber)) {
           const prevPhase = gameState ? gameState.phase : '';
           const isNewRound = !gameState || srvState.roundNumber !== gameState.roundNumber;
-          if (isNewRound) lastRenderedEventSeq = 0;
+          if (isNewRound) {
+            lastRenderedEventSeq = 0;
+            lastAnimatedPlaySeq = -1;
+            lastSeenRecentEventSeq = 0;
+            mergedRecentEvents = [];
+          }
+          if (Array.isArray(srvState.recentEvents)) {
+            syncMergedRecentEvents(srvState.recentEvents);
+          }
           gameState = srvState;
           if (!$('game-screen').classList.contains('active')) {
             showScreen('game-screen');
@@ -1421,6 +1594,8 @@
           if (gameState.phase === 'roundOver') {
             handleRoundOver();
           }
+        } else if (gameState && Array.isArray(res.recentEvents)) {
+          renderActionLog();
         }
       }
     }
@@ -1457,24 +1632,26 @@
   }
 
   async function pushHostStateToServer(processedIds = []) {
-    if (!gameState) return;
+    if (!gameState) return null;
     if (processedIds.length > 0) {
       hostPendingSyncIds.push(...processedIds);
     }
     if (hostSyncing) {
       hostSyncNeeded = true;
-      return;
+      return null;
     }
     hostSyncing = true;
+    let lastRes = null;
     try {
       do {
         hostSyncNeeded = false;
         const batchIds = hostPendingSyncIds.splice(0, hostPendingSyncIds.length);
-        await OnlineManager.syncHostState(gameState, batchIds);
+        lastRes = await OnlineManager.syncHostState(gameState, batchIds);
       } while (hostSyncNeeded && gameState);
     } finally {
       hostSyncing = false;
     }
+    return lastRes;
   }
 
   async function startOnlineRoundAsHost({ resetRanks = false } = {}) {
@@ -1520,6 +1697,9 @@
     myPlayerId = ses.playerId;
     hostProcessedMoveIds.clear();
     lastRenderedEventSeq = 0;
+    lastAnimatedPlaySeq = -1;
+    lastSeenRecentEventSeq = 0;
+    mergedRecentEvents = [];
     roundRecordedKey = '';
 
     gameState = E.createRoundState({
@@ -1543,7 +1723,7 @@
     showScreen('game-screen');
     renderGame();
     processGameEvents();
-    scheduleNextAiIfNeeded();
+    scheduleNextStep();
   }
 
   // ============================================================
@@ -1557,11 +1737,12 @@
     const preset = SPEED_PRESETS[speedKey] || SPEED_PRESETS.normal;
     const btn = $('btn-speed');
     btn.textContent = `${preset.label} ${preset.short}`;
-    btn.classList.toggle('speed-turbo', speedKey === 'turbo');
+    btn.classList.toggle('speed-fast', speedKey === 'fast');
+    btn.classList.toggle('speed-slow', speedKey === 'slow');
   }
 
   function cycleSpeed() {
-    const order = ['normal', 'fast', 'turbo'];
+    const order = ['slow', 'normal', 'fast'];
     const next = order[(order.indexOf(speedKey) + 1) % order.length];
     saveSpeed(next);
     updateSpeedButton();

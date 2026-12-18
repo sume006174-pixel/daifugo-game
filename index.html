@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=1.1" />
 </head>
 <body class="theme-heimin">
   <!-- 背景レイヤー（エメラルドグリーン＋街並み・公園シルエット＋階級／革命ムード） -->
@@ -122,7 +122,7 @@
       </div>
     </div>
 
-    <div class="corner-version">v1.0</div>
+    <div class="corner-version">v1.1</div>
   </section>
 
   <!-- ======================================================== -->
@@ -213,7 +213,7 @@
         <button id="btn-leave-room" class="btn btn-glass btn-full" type="button">部屋から退出する</button>
       </div>
     </div>
-    <div class="corner-version">v1.0</div>
+    <div class="corner-version">v1.1</div>
   </section>
 
   <!-- ======================================================== -->
@@ -230,6 +230,12 @@
       </div>
     </header>
 
+    <!-- 直近アクションログ（2行常時表示） -->
+    <div id="action-log-bar" class="action-log-bar" aria-live="polite">
+      <div class="action-log-line is-prev"></div>
+      <div class="action-log-line is-latest">対戦準備中…</div>
+    </div>
+
     <!-- 盤面エリア -->
     <main class="table-arena">
       <!-- 上の対戦相手 -->
@@ -243,10 +249,16 @@
           <!-- 発動中の状態バッジ（革命中・しばり・11バック・リバース） -->
           <div id="status-badges" class="status-badges"></div>
 
+          <!-- 場流しホールドバナー（8切り・スペ3・全員パス等） -->
+          <div id="clear-hold-banner" class="clear-hold-banner hidden"></div>
+
           <!-- 場に出されたカード -->
           <div id="table-pile" class="table-pile">
             <div class="table-empty-hint">場が流れました</div>
           </div>
+
+          <!-- 誰が出したか常時ラベル -->
+          <div id="table-played-by" class="table-played-by hidden"></div>
 
           <!-- 現在のターン・特殊ガイドバナー -->
           <div id="turn-banner" class="turn-banner">ゲーム開始</div>
@@ -268,7 +280,10 @@
 
         <!-- 自分のステータス＆出す／パスボタン -->
         <div class="my-controls-row">
-          <div id="my-info-plate" class="my-info-plate"></div>
+          <div class="my-plate-wrap">
+            <div id="my-speech" class="my-speech hidden"></div>
+            <div id="my-info-plate" class="my-info-plate"></div>
+          </div>
 
           <div id="normal-action-btns" class="action-buttons">
             <button id="btn-clear-select" class="btn-action-sub" type="button" title="選択解除">✕</button>
@@ -288,7 +303,7 @@
     <!-- 右下：CPU進行速度切替ボタン ＋ バージョン -->
     <div class="fab-right-group">
       <button id="btn-speed" class="fab-speed" type="button">標準 1x</button>
-      <span class="game-version">v1.0</span>
+      <span class="game-version">v1.1</span>
     </div>
 
     <!-- 演出カットインオーバーレイ -->
@@ -410,12 +425,12 @@
   <!-- トースト通知 -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <!-- スクリプト読込 -->
-  <script src="js/config.js"></script>
-  <script src="js/sound.js"></script>
-  <script src="js/engine.js"></script>
-  <script src="js/ai.js"></script>
-  <script src="js/online.js"></script>
-  <script src="js/app.js"></script>
+  <!-- スクリプト読込（v1.1 キャッシュバスティング） -->
+  <script src="js/config.js?v=1.1"></script>
+  <script src="js/sound.js?v=1.1"></script>
+  <script src="js/engine.js?v=1.1"></script>
+  <script src="js/ai.js?v=1.1"></script>
+  <script src="js/online.js?v=1.1"></script>
+  <script src="js/app.js?v=1.1"></script>
 </body>
 </html>

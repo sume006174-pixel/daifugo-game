@@ -1,11 +1,9 @@
 /**
- * 2〜4人オンライン対戦（GAS CacheService 1.2秒ポーリング）
+ * 2〜4人オンライン対戦（GAS CacheService × seq軽量差分 × 0.7秒チェインポーリング）
  * ＋ 歴戦100戦＆マイレコード保存（GAS スプレッドシート / ローカルフォールバック）
  */
 
 const OnlineManager = (() => {
-  const POLL_MS = 1200;
-
   let session = {
     active: false,
     roomId: '',
@@ -17,7 +15,8 @@ const OnlineManager = (() => {
   };
 
   let pollTimer = null;
-  let pollingInFlight = false;
+  let pollGeneration = 0;
+  let pollingActive = false;
   let onStateCallback = null;
   let onErrorCallback = null;
 
@@ -66,6 +65,19 @@ const OnlineManager = (() => {
     } catch (_) {}
   }
 
+  function ingestServerResponse(res, { notify = true } = {}) {
+    if (!res || !res.ok || !session.active) return;
+    if (typeof res.seq === 'number' && res.seq >= session.lastSeq) {
+      session.lastSeq = res.seq;
+    }
+    if (res.room) {
+      session.room = res.room;
+    }
+    if (notify && onStateCallback && !res.unchanged) {
+      onStateCallback(res);
+    }
+  }
+
   async function createRoom(playerName, rules, lobbyOptions) {
     stopPolling();
     const res = await apiCall({
@@ -81,7 +93,7 @@ const OnlineManager = (() => {
       playerId: res.playerId,
       playerName: playerName || 'ホスト',
       isHost: true,
-      lastSeq: 0,
+      lastSeq: typeof res.seq === 'number' ? res.seq : 1,
       room: res.room,
     };
     saveSessionLocal();
@@ -104,7 +116,7 @@ const OnlineManager = (() => {
       playerId: res.playerId,
       playerName: playerName || 'ゲスト',
       isHost: false,
-      lastSeq: 0,
+      lastSeq: typeof res.seq === 'number' ? res.seq : 1,
       room: res.room,
     };
     saveSessionLocal();
@@ -113,29 +125,33 @@ const OnlineManager = (() => {
 
   async function updateLobbyRules(rules, lobbyOptions) {
     if (!session.active || !session.isHost) return { ok: false };
-    return apiCall({
+    const res = await apiCall({
       action: 'df_rule',
       roomId: session.roomId,
       playerId: session.playerId,
       rules,
       lobbyOptions,
     });
+    ingestServerResponse(res, { notify: false });
+    return res;
   }
 
   async function startGame(fullGameState) {
     if (!session.active || !session.isHost) return { ok: false };
-    return apiCall({
+    const res = await apiCall({
       action: 'df_start',
       roomId: session.roomId,
       playerId: session.playerId,
       gameState: fullGameState,
     });
+    ingestServerResponse(res, { notify: false });
+    return res;
   }
 
-  // ゲストが行動を送信
+  // ゲストが行動を送信（レスポンスに最新状態が即返却される）
   async function sendGuestMove(move) {
     if (!session.active) return { ok: false };
-    return apiCall({
+    const res = await apiCall({
       action: 'df_action',
       roomId: session.roomId,
       playerId: session.playerId,
@@ -145,18 +161,27 @@ const OnlineManager = (() => {
         playerId: session.playerId,
       },
     });
+    ingestServerResponse(res, { notify: true });
+    return res;
   }
 
-  // ホストが権威ある最新盤面を同期
+  // ホストが権威ある最新盤面を同期（レスポンスの pendingMoves も即時取得）
   async function syncHostState(fullGameState, processedMoveIds = []) {
     if (!session.active || !session.isHost) return { ok: false };
-    return apiCall({
+    const res = await apiCall({
       action: 'df_action',
       roomId: session.roomId,
       playerId: session.playerId,
       syncState: fullGameState,
       processedMoveIds,
     });
+    if (res && res.ok) {
+      if (typeof res.seq === 'number' && res.seq >= session.lastSeq) {
+        session.lastSeq = res.seq;
+      }
+      if (res.room) session.room = res.room;
+    }
+    return res;
   }
 
   async function leaveRoom() {
@@ -197,42 +222,66 @@ const OnlineManager = (() => {
     saveSessionLocal();
   }
 
+  function getNextPollIntervalMs() {
+    const isPlaying = session.room && session.room.status === 'playing';
+    if (typeof ONLINE_TIMINGS !== 'undefined') {
+      return isPlaying ? ONLINE_TIMINGS.POLL_PLAYING_MS : ONLINE_TIMINGS.POLL_LOBBY_MS;
+    }
+    return isPlaying ? 700 : 1100;
+  }
+
+  /**
+   * 前の通信完了後に setTimeout で次を呼ぶチェイン方式（通信詰まりゼロ）
+   * 対戦中は 0.7秒間隔、seq 変化なしならサーバーから超軽量 unchanged 応答のみ
+   */
   function startPolling(onState, onError) {
     stopPolling();
     onStateCallback = onState;
     onErrorCallback = onError;
+    pollingActive = true;
+    const gen = ++pollGeneration;
 
-    const tick = async () => {
-      if (!session.active || pollingInFlight) return;
-      pollingInFlight = true;
+    const loop = async () => {
+      if (!pollingActive || gen !== pollGeneration || !session.active) return;
+
       try {
         const res = await apiCall({
           action: 'df_state',
           roomId: session.roomId,
           playerId: session.playerId,
+          seq: session.lastSeq,
         });
-        if (!session.active) return;
+
+        if (!pollingActive || gen !== pollGeneration || !session.active) return;
+
         if (res.ok) {
-          session.room = res.room;
-          if (onStateCallback) onStateCallback(res);
+          if (res.unchanged) {
+            // 変化なし：軽量応答で接続OKのみ反映
+            if (typeof res.seq === 'number') session.lastSeq = res.seq;
+            if (onStateCallback) onStateCallback({ ok: true, unchanged: true, seq: session.lastSeq, room: session.room });
+          } else {
+            ingestServerResponse(res, { notify: true });
+          }
         } else if (onErrorCallback) {
           onErrorCallback(res.error || '状態取得に失敗しました');
         }
       } finally {
-        pollingInFlight = false;
+        if (pollingActive && gen === pollGeneration && session.active) {
+          pollTimer = setTimeout(loop, getNextPollIntervalMs());
+        }
       }
     };
 
-    tick();
-    pollTimer = setInterval(tick, POLL_MS);
+    loop();
   }
 
   function stopPolling() {
+    pollingActive = false;
+    pollGeneration++;
     if (pollTimer) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
-    pollingInFlight = false;
   }
 
   return {
@@ -351,7 +400,6 @@ const HistoryStore = (() => {
   }
 
   function computePersonalStats(records, myName) {
-    // 自分が参加した記録を抽出（ローカル記録は isMe 付き、クラウド記録は名前一致も補完）
     const myMatches = records.filter(r => {
       if (Array.isArray(r.rankings) && r.rankings.some(x => x.isMe)) return true;
       if (myName && r.myName === myName) return true;
@@ -365,7 +413,6 @@ const HistoryStore = (() => {
     let countingCurrent = true;
     let running = 0;
 
-    // 新しい順（インデックス0が最新）で連勝計算
     for (const r of myMatches) {
       const meEntry = Array.isArray(r.rankings)
         ? (r.rankings.find(x => x.isMe) || r.rankings.find(x => x.name === myName))

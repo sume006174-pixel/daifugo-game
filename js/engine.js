@@ -623,7 +623,7 @@ const DaifugoEngine = (() => {
       mode,
       rules: r,
       players,
-      phase: 'playing', // 'exchange' | 'playing' | 'fourDome' | 'choose7' | 'choose10' | 'choose12' | 'roundOver'
+      phase: 'playing', // 'exchange' | 'playing' | 'clearing' | 'fourDome' | 'choose7' | 'choose10' | 'choose12' | 'roundOver'
       currentTurn: firstTurn,
       direction: 1, // 1 = 時計回り（左→上→右→自分）, -1 = 逆回り
       revolution: false,
@@ -632,7 +632,10 @@ const DaifugoEngine = (() => {
       gekishibaActive: false,
       tablePile: [],    // 現在の場のプレイ履歴（最大直近数件表示用）
       tableTop: null,   // 直近の場プレイ
+      lastPlayMeta: null, // { playerIdx, playerId, playerName, cardsText, seq }
       lastPlayerIdx: -1,
+      pendingClear: null, // { reason, bannerText, logText, nextLeadIdx }
+      lastActionKind: 'play', // 'play' | 'pass' | 'special' | 'clear'
       seenCards: [],    // カウンティング用：今ラウンドで場に出た／捨てられた全カード
       finishOrderTop: [],    // 上位確定（先着）
       finishOrderBottom: [], // 下位確定（反則・都落ち：先落ちが最下位）
@@ -642,12 +645,22 @@ const DaifugoEngine = (() => {
       fourDomeTarget: -1,
       fourDomeOrigin: -1,
       events: [],            // UI演出・SE用のイベントキュー
+      recentEvents: [],      // 直近5件の行動履歴（ミニログ・取りこぼし防止用）
+      eventCounter: 0,
       seq: 1,
     };
 
     // 2戦目以降のカード交換セットアップ
     if (roundNumber > 1 && r.cardExchange && prevRanks) {
       setupCardExchange(state);
+    } else {
+      const leadName = players[firstTurn]?.name || '';
+      pushRecentEvent(state, {
+        actorId: players[firstTurn]?.id || '',
+        actorName: leadName,
+        text: `第${roundNumber}戦スタート！${leadName}の親から開始`,
+        type: 'info',
+      });
     }
 
     return state;
@@ -732,10 +745,54 @@ const DaifugoEngine = (() => {
         const d3 = state.players.findIndex(p => p.hand.some(c => !c.isJoker && c.suit === 'D' && c.rank === 3));
         if (d3 >= 0) state.currentTurn = d3;
       }
+      const leadName = state.players[state.currentTurn]?.name || '';
+      pushRecentEvent(state, {
+        actorId: state.players[state.currentTurn]?.id || '',
+        actorName: leadName,
+        text: `カード交換完了！${leadName}の親から開始`,
+        type: 'info',
+      });
       pushEvent(state, 'exchange_complete', { summary: state.exchangeSummary });
     }
     state.seq++;
     return { ok: true };
+  }
+
+  function formatCardOne(c) {
+    if (!c) return '';
+    if (c.isJoker) return '🃏JK';
+    return `${SUIT_SYMBOLS[c.suit] || ''}${RANK_LABELS[c.rank] || c.rank}`;
+  }
+
+  function formatCardsSummary(cards, playType = 'single') {
+    if (!cards || cards.length === 0) return '';
+    if (cards.length === 1) return formatCardOne(cards[0]);
+    if (playType === 'stairs') {
+      const normals = cards.filter(c => !c.isJoker).sort((a, b) => a.rank - b.rank);
+      const suitSym = normals[0] ? SUIT_SYMBOLS[normals[0].suit] : '';
+      const first = normals[0] ? `${suitSym}${RANK_LABELS[normals[0].rank]}` : formatCardOne(cards[0]);
+      const last = normals[normals.length - 1] ? `${suitSym}${RANK_LABELS[normals[normals.length - 1].rank]}` : formatCardOne(cards[cards.length - 1]);
+      return `${first}〜${last}（階段${cards.length}枚）`;
+    }
+    const parts = cards.slice(0, 3).map(formatCardOne).join('・');
+    if (cards.length <= 3) return `${parts}（${cards.length}枚）`;
+    return `${parts}…（${cards.length}枚）`;
+  }
+
+  function pushRecentEvent(state, { actorId = '', actorName = '', text = '', type = 'play' }) {
+    state.eventCounter = (state.eventCounter || 0) + 1;
+    if (!Array.isArray(state.recentEvents)) state.recentEvents = [];
+    state.recentEvents.push({
+      seq: state.eventCounter,
+      stateSeq: state.seq,
+      actorId,
+      actorName,
+      text,
+      type,
+    });
+    if (state.recentEvents.length > 5) {
+      state.recentEvents = state.recentEvents.slice(-5);
+    }
   }
 
   function pushEvent(state, type, data = {}) {
@@ -757,17 +814,73 @@ const DaifugoEngine = (() => {
     }
   }
 
-  function clearTable(state, reason = 'pass') {
+  /**
+   * 場流し直前の「見せ間（clearing）」フェーズをセット（カードは消さず残す）
+   */
+  function scheduleClear(state, { reason = 'all_pass', nextLeadIdx = 0 }) {
+    const leadName = state.players[nextLeadIdx]?.name || '次';
+    let bannerText = `🌊 場が流れます！${leadName}の親で再開`;
+    let logText = `🌊 場が流れて${leadName}の親`;
+
+    if (reason === 'eightGiri') {
+      bannerText = '🌊 8切り！場が流れます';
+      logText = `🌊 8切り！場が流れて${leadName}の親`;
+    } else if (reason === 'spade3') {
+      bannerText = '🌊 スペ3返し！場が流れます';
+      logText = `🌊 スペ3返し！場が流れて${leadName}の親`;
+    } else if (reason === 'all_pass') {
+      bannerText = `🌊 全員パス！${leadName}の親で再開`;
+      logText = `🌊 全員パス！${leadName}の親で再開`;
+    } else if (reason === 'skip_all') {
+      bannerText = `🌊 全員スキップ！${leadName}の親で再開`;
+      logText = `🌊 全員スキップ！${leadName}の親で再開`;
+    } else if (reason === 'finish_clear') {
+      bannerText = `🌊 上がりで場流し！${leadName}の親で再開`;
+      logText = `🌊 上がりで場が流れて${leadName}の親`;
+    }
+
+    state.phase = 'clearing';
+    state.pendingClear = {
+      reason,
+      bannerText,
+      logText,
+      nextLeadIdx,
+    };
+    state.lastActionKind = 'clear';
+    pushRecentEvent(state, {
+      actorId: state.players[nextLeadIdx]?.id || '',
+      actorName: leadName,
+      text: logText,
+      type: 'clear',
+    });
+    pushEvent(state, 'clear_preview', { reason, bannerText, nextLeadIdx });
+  }
+
+  /**
+   * 見せ間ホールド終了後に実際に場を流して次の親から再開する
+   */
+  function finalizeClear(state) {
+    if (!state || state.phase !== 'clearing' || !state.pendingClear) {
+      return { ok: false };
+    }
+    const { reason, nextLeadIdx } = state.pendingClear;
     state.tablePile = [];
     state.tableTop = null;
+    state.lastPlayMeta = null;
     state.elevenBack = false;
     state.lockedSuits = null;
     state.gekishibaActive = false;
     state.players.forEach(p => {
       p.passed = false;
-      if (p.lastSpeech === 'パス') p.lastSpeech = '';
+      p.lastSpeech = '';
     });
-    pushEvent(state, 'table_clear', { reason });
+    state.pendingClear = null;
+    state.phase = 'playing';
+    state.currentTurn = nextLeadIdx;
+    state.lastActionKind = 'play';
+    pushEvent(state, 'table_clear', { reason, nextLeadIdx });
+    state.seq++;
+    return { ok: true };
   }
 
   /**
@@ -789,18 +902,24 @@ const DaifugoEngine = (() => {
       state.finishOrderBottom.push(playerIdx);
       if (isFoul) {
         p.lastSpeech = '反則上がり！';
+        state.lastActionKind = 'special';
+        pushRecentEvent(state, { actorId: p.id, actorName: p.name, text: `🚫 ${p.name}：反則上がり（${foulReason}）`, type: 'special' });
         pushEvent(state, 'cutin', { kind: 'foul', playerIdx, name: p.name, detail: foulReason });
       } else {
         p.lastSpeech = '都落ち…';
+        state.lastActionKind = 'special';
+        pushRecentEvent(state, { actorId: p.id, actorName: p.name, text: `⚡ ${p.name}：都落ちで大貧民へ転落`, type: 'special' });
         pushEvent(state, 'cutin', { kind: 'miyako', playerIdx, name: p.name });
       }
     } else {
       p.finished = true;
       state.finishOrderTop.push(playerIdx);
       const place = state.finishOrderTop.length;
-      p.lastSpeech = place === 1 ? '大富豪！' : `${place}位上がり！`;
+      p.lastSpeech = place === 1 ? '👑 大富豪！' : `${place}位上がり！`;
 
       if (place === 1) {
+        state.lastActionKind = 'special';
+        pushRecentEvent(state, { actorId: p.id, actorName: p.name, text: `👑 ${p.name} が1位上がり（大富豪）！`, type: 'special' });
         pushEvent(state, 'cutin', { kind: 'daifugo', playerIdx, name: p.name });
         // 都落ちチェック：2戦目以降、前戦の大富豪が1位になれなかった瞬間
         if (state.rules.miyakoOchi && state.roundNumber > 1) {
@@ -812,6 +931,7 @@ const DaifugoEngine = (() => {
           }
         }
       } else {
+        pushRecentEvent(state, { actorId: p.id, actorName: p.name, text: `🎉 ${p.name} が${place}位で上がり！`, type: 'special' });
         pushEvent(state, 'player_finish', { playerIdx, name: p.name, place });
       }
     }
@@ -854,28 +974,25 @@ const DaifugoEngine = (() => {
   }
 
   /**
-   * 次の手番決定（全員パス判定含む）
+   * 次の手番決定（全員パス判定・場流しホールド含む）
    */
-  function advanceTurnAfterAction(state, actorIdx, { skipCount = 0, forceClear = false, actorKeepsLead = false } = {}) {
+  function advanceTurnAfterAction(state, actorIdx, { skipCount = 0, forceClear = false, clearReason = 'effect', actorKeepsLead = false } = {}) {
     if (checkRoundOver(state)) return;
 
     const active = getActivePlayers(state);
     const actor = state.players[actorIdx];
 
     if (forceClear) {
-      clearTable(state, 'effect');
-      if (actorKeepsLead && !actor.finished && !actor.eliminated) {
-        state.currentTurn = actorIdx;
-      } else {
-        state.currentTurn = getNextActiveIndex(state, actorIdx, 1);
-      }
+      const nextLead = (actorKeepsLead && !actor.finished && !actor.eliminated)
+        ? actorIdx
+        : getNextActiveIndex(state, actorIdx, 1);
+      scheduleClear(state, { reason: clearReason, nextLeadIdx: nextLead });
       return;
     }
 
-    // 5スキップで残りの他プレイヤー全員を飛び越えた場合 → 場流し＆自分リード
+    // 5スキップで残りの他プレイヤー全員を飛び越えた場合 → 場流しホールド＆自分リード
     if (skipCount > 0 && !actor.finished && !actor.eliminated && skipCount >= active.length - 1) {
-      clearTable(state, 'skip_all');
-      state.currentTurn = actorIdx;
+      scheduleClear(state, { reason: 'skip_all', nextLeadIdx: actorIdx });
       return;
     }
 
@@ -887,21 +1004,20 @@ const DaifugoEngine = (() => {
   }
 
   function checkAllPassedAndClear(state) {
-    if (!state.tableTop || state.phase === 'roundOver') return;
+    if (!state.tableTop || state.phase === 'roundOver' || state.phase === 'clearing') return;
     const active = getActivePlayers(state);
     const nonPassed = active.filter(({ p }) => !p.passed);
 
-    // 1人だけパスしていない（＝最後に出した本人）かつ今その人の手番、または全員パス（あがり残しで親が抜けた場合）
+    // 全員パス（あがり残しで親が抜けた場合）
     if (nonPassed.length === 0) {
       const leadIdx = getNextActiveIndex(state, state.lastPlayerIdx, 1);
-      clearTable(state, 'all_pass');
-      state.currentTurn = leadIdx;
+      scheduleClear(state, { reason: 'all_pass', nextLeadIdx: leadIdx });
       return;
     }
 
+    // 1人だけパスしていない（＝最後に出した本人）
     if (nonPassed.length === 1 && nonPassed[0].idx === state.lastPlayerIdx) {
-      clearTable(state, 'all_pass');
-      state.currentTurn = state.lastPlayerIdx;
+      scheduleClear(state, { reason: 'all_pass', nextLeadIdx: state.lastPlayerIdx });
       return;
     }
 
@@ -972,11 +1088,12 @@ const DaifugoEngine = (() => {
         }
         const actorDone = actor.finished || actor.eliminated;
         if (actorDone && state.rules.finishCardRule === 'clear') {
-          advanceTurnAfterAction(state, next.playerIdx, { forceClear: true, actorKeepsLead: false });
+          advanceTurnAfterAction(state, next.playerIdx, { forceClear: true, clearReason: 'finish_clear', actorKeepsLead: false });
         } else {
           advanceTurnAfterAction(state, next.playerIdx, {
             skipCount: next.skipCount || 0,
             forceClear: Boolean(next.forceClear),
+            clearReason: next.clearReason || 'effect',
             actorKeepsLead: Boolean(next.actorKeepsLead),
           });
         }
@@ -1031,7 +1148,17 @@ const DaifugoEngine = (() => {
     player.hand = player.hand.filter(c => !idSet.has(c.id));
     recordSeen(state, cards);
     player.passed = false;
-    player.lastSpeech = '';
+    const cardsSummary = formatCardsSummary(cards, play.type);
+    const defaultSpeech = cards.length === 1 ? `${cardsSummary} を出した！` : cardsSummary;
+    player.lastSpeech = defaultSpeech;
+    state.lastActionKind = 'play';
+    state.lastPlayMeta = {
+      playerIdx: playerIndex,
+      playerId: player.id,
+      playerName: player.name,
+      cardsText: cardsSummary,
+      seq: state.seq,
+    };
 
     // 4止めフェーズでの4出し
     if (play.isFourDome) {
@@ -1042,7 +1169,14 @@ const DaifugoEngine = (() => {
       state.fourDomeOrigin = -1;
       state.pendingActions = [];
       state.phase = 'playing';
-      player.lastSpeech = '4止め！';
+      state.lastActionKind = 'special';
+      player.lastSpeech = `🛡️ 4止め！${cardsSummary}`;
+      pushRecentEvent(state, {
+        actorId: player.id,
+        actorName: player.name,
+        text: `🛡️ ${player.name}：${cardsSummary} で4止め！`,
+        type: 'special',
+      });
       pushEvent(state, 'cutin', { kind: 'fourDome', playerIdx: playerIndex, name: player.name });
 
       // 4止めで上がった場合
@@ -1051,7 +1185,7 @@ const DaifugoEngine = (() => {
         handlePlayerFinish(state, playerIndex, { isFoul: foul.foul, foulReason: foul.reason });
         if (!checkRoundOver(state)) {
           if (rules.finishCardRule === 'clear') {
-            advanceTurnAfterAction(state, playerIndex, { forceClear: true, actorKeepsLead: false });
+            advanceTurnAfterAction(state, playerIndex, { forceClear: true, clearReason: 'finish_clear', actorKeepsLead: false });
           } else {
             advanceTurnAfterAction(state, playerIndex, {});
           }
@@ -1101,10 +1235,34 @@ const DaifugoEngine = (() => {
     const count9 = rules.nineReverse ? countRank(9) : 0;
     const count12 = rules.twelveBomber ? countRank(12) : 0;
 
+    // 行動ログ（通常出し・特殊出しのサマリー）
+    const effectTags = [];
+    if (isRevTrigger) effectTags.push(state.revolution ? '革命返し' : '革命');
+    if (play.isSpade3Counter) effectTags.push('スペ3返し');
+    if (hasEight) effectTags.push('8切り');
+    if (hasEleven) effectTags.push('11バック');
+    if (count9 > 0 && count9 % 2 === 1) effectTags.push('9リバース');
+    if (count5 > 0) effectTags.push(`${count5}スキップ`);
+    if (count7 > 0) effectTags.push('7渡し');
+    if (count10 > 0) effectTags.push('10捨て');
+    if (count12 > 0) effectTags.push('12ボンバー');
+
+    const logSuffix = effectTags.length > 0 ? `（${effectTags.join('・')}）` : '';
+    pushRecentEvent(state, {
+      actorId: player.id,
+      actorName: player.name,
+      text: `${player.name}：${cardsSummary} を出した${logSuffix}`,
+      type: effectTags.length > 0 ? 'special' : 'play',
+    });
+
+    if (effectTags.length > 0) {
+      state.lastActionKind = 'special';
+    }
+
     // 革命適用
     if (isRevTrigger) {
       state.revolution = !state.revolution;
-      player.lastSpeech = state.revolution ? '革命！！' : '革命返し！！';
+      player.lastSpeech = `${state.revolution ? '🔥革命！' : '🔥革命返し！'} ${cardsSummary}`;
       pushEvent(state, 'cutin', {
         kind: 'revolution',
         active: state.revolution,
@@ -1116,26 +1274,26 @@ const DaifugoEngine = (() => {
     // 11バック適用
     if (hasEleven) {
       state.elevenBack = !state.elevenBack;
-      if (!player.lastSpeech) player.lastSpeech = '11バック！';
+      if (player.lastSpeech === defaultSpeech) player.lastSpeech = `🔄11バック！${cardsSummary}`;
       pushEvent(state, 'cutin', { kind: 'elevenBack', playerIdx: playerIndex, name: player.name });
     }
 
     // 9リバース適用
     if (count9 > 0 && count9 % 2 === 1) {
       state.direction *= -1;
-      if (!player.lastSpeech) player.lastSpeech = 'リバース！';
+      if (player.lastSpeech === defaultSpeech) player.lastSpeech = `🔁リバース！${cardsSummary}`;
       pushEvent(state, 'cutin', { kind: 'nineReverse', playerIdx: playerIndex, name: player.name });
     }
 
     // 5スキップ演出
     if (count5 > 0) {
-      if (!player.lastSpeech) player.lastSpeech = `${count5}スキップ！`;
+      if (player.lastSpeech === defaultSpeech) player.lastSpeech = `⏭️${count5}スキップ！${cardsSummary}`;
       pushEvent(state, 'cutin', { kind: 'fiveSkip', count: count5, playerIdx: playerIndex, name: player.name });
     }
 
     // スペ3返し
     if (play.isSpade3Counter) {
-      player.lastSpeech = 'スペ3返し！';
+      player.lastSpeech = `♠3 スペ3返し！`;
       pushEvent(state, 'cutin', { kind: 'spade3', playerIdx: playerIndex, name: player.name });
     }
 
@@ -1149,12 +1307,11 @@ const DaifugoEngine = (() => {
       }
       // あがり時：スペ3・8切り・流す設定なら場流し、残す設定なら場を残して次へ
       const shouldClear = play.isSpade3Counter || hasEight || rules.finishCardRule === 'clear';
-      if (count12 > 0 && !foul.foul) {
-        // 12ボンバーで上がった場合でも反則でなければボンバー効果発動は任意→上がり優先で終了がスムーズ
-      }
+      const cReason = play.isSpade3Counter ? 'spade3' : (hasEight ? 'eightGiri' : 'finish_clear');
       advanceTurnAfterAction(state, playerIndex, {
         skipCount: shouldClear ? 0 : count5,
         forceClear: shouldClear,
+        clearReason: cReason,
         actorKeepsLead: false,
       });
       state.seq++;
@@ -1163,7 +1320,7 @@ const DaifugoEngine = (() => {
 
     // 8切り ＋ 4止め判定（まだ本人が手札を残している時）
     if (hasEight) {
-      player.lastSpeech = '8切り！';
+      player.lastSpeech = `✂️8切り！${cardsSummary}`;
       pushEvent(state, 'cutin', { kind: 'eightGiri', playerIdx: playerIndex, name: player.name });
 
       if (rules.fourDome && !play.isSpade3Counter) {
@@ -1182,6 +1339,7 @@ const DaifugoEngine = (() => {
             type: 'resolveTurn',
             playerIdx: playerIndex,
             forceClear: true,
+            clearReason: 'eightGiri',
             actorKeepsLead: true,
           });
           state.seq++;
@@ -1192,6 +1350,7 @@ const DaifugoEngine = (() => {
 
     // 特殊選択系アクション（7渡し・10捨て・12ボンバー）をキューへ
     const forceClear = Boolean(play.isSpade3Counter || hasEight);
+    const clearReason = play.isSpade3Counter ? 'spade3' : (hasEight ? 'eightGiri' : 'effect');
     const actorKeepsLead = forceClear;
 
     state.pendingActions = [];
@@ -1214,6 +1373,7 @@ const DaifugoEngine = (() => {
         playerIdx: playerIndex,
         skipCount: forceClear ? 0 : count5,
         forceClear,
+        clearReason,
         actorKeepsLead,
       });
       processNextPendingOrFinishTurn(state);
@@ -1221,6 +1381,7 @@ const DaifugoEngine = (() => {
       advanceTurnAfterAction(state, playerIndex, {
         skipCount: forceClear ? 0 : count5,
         forceClear,
+        clearReason,
         actorKeepsLead,
       });
     }
@@ -1259,6 +1420,13 @@ const DaifugoEngine = (() => {
     const p = state.players[playerIndex];
     p.passed = true;
     p.lastSpeech = 'パス';
+    state.lastActionKind = 'pass';
+    pushRecentEvent(state, {
+      actorId: p.id,
+      actorName: p.name,
+      text: `${p.name}：パス`,
+      type: 'pass',
+    });
     pushEvent(state, 'pass', { playerIdx: playerIndex, name: p.name });
 
     advanceTurnAfterAction(state, playerIndex, {});
@@ -1298,7 +1466,14 @@ const DaifugoEngine = (() => {
 
     actor.hand = actor.hand.filter(c => !idSet.has(c.id));
     target.hand = sortHand([...target.hand, ...chosen], isReversed(state));
-    actor.lastSpeech = `${target.name}へ${need}枚渡し！`;
+    actor.lastSpeech = `🎁 ${target.name}へ${need}枚渡し！`;
+    state.lastActionKind = 'special';
+    pushRecentEvent(state, {
+      actorId: actor.id,
+      actorName: actor.name,
+      text: `🎁 ${actor.name}：${target.name}に${need}枚渡した`,
+      type: 'special',
+    });
     pushEvent(state, 'effect_done', { kind: 'sevenPass', fromIdx: playerIndex, toIdx: act.targetIdx, count: need });
 
     state.pendingActions.shift();
@@ -1324,7 +1499,14 @@ const DaifugoEngine = (() => {
 
     actor.hand = actor.hand.filter(c => !idSet.has(c.id));
     recordSeen(state, chosen);
-    actor.lastSpeech = `${need}枚捨て！`;
+    actor.lastSpeech = `🗑️ ${need}枚捨て！`;
+    state.lastActionKind = 'special';
+    pushRecentEvent(state, {
+      actorId: actor.id,
+      actorName: actor.name,
+      text: `🗑️ ${actor.name}：手札を${need}枚捨てた`,
+      type: 'special',
+    });
     pushEvent(state, 'effect_done', { kind: 'tenDiscard', playerIdx: playerIndex, count: need });
 
     state.pendingActions.shift();
@@ -1362,7 +1544,14 @@ const DaifugoEngine = (() => {
     });
 
     const rankNames = uniqueRanks.map(r => RANK_LABELS[r]).join('・');
-    state.players[playerIndex].lastSpeech = `${rankNames}を爆破！`;
+    state.players[playerIndex].lastSpeech = `💣 ${rankNames}を爆破！`;
+    state.lastActionKind = 'special';
+    pushRecentEvent(state, {
+      actorId: state.players[playerIndex].id,
+      actorName: state.players[playerIndex].name,
+      text: `💣 ${state.players[playerIndex].name}：「${rankNames}」を爆破（${totalBombed}枚消去）`,
+      type: 'special',
+    });
     pushEvent(state, 'effect_done', {
       kind: 'twelveBomber',
       playerIdx: playerIndex,
@@ -1407,6 +1596,8 @@ const DaifugoEngine = (() => {
     resolveSevenPass,
     resolveTenDiscard,
     resolveTwelveBomber,
+    finalizeClear,
+    formatCardsSummary,
     clearEvents,
   };
 })();

@@ -11,7 +11,7 @@
 // ============================================================
 const API_URL = 'https://script.google.com/macros/s/AKfycbxHkLxJZ9NkewRRRHU8yM2HHrv36uI4U7MuISd-3TxZEHAM-wNJ2mI0QkEvrzhhv6Ii/exec';
 
-const APP_VERSION = 'v1.0';
+const APP_VERSION = 'v1.1';
 
 const STORAGE_KEYS = {
   RULES: 'daifugo_rules_v1',
@@ -22,11 +22,19 @@ const STORAGE_KEYS = {
   ONLINE_SESSION: 'daifugo_online_session_v1',
 };
 
-// CPU思考速度プリセット（ミリ秒）
+// CPU思考速度プリセット（ミリ秒・見やすさとテンポを両立）
 const SPEED_PRESETS = {
-  normal: { id: 'normal', label: '標準', short: '1x', delayMs: 300, passClearMs: 380 },
-  fast:   { id: 'fast',   label: '高速', short: '2x', delayMs: 150, passClearMs: 220 },
-  turbo:  { id: 'turbo',  label: '爆速', short: '>>', delayMs: 50,  passClearMs: 110 },
+  slow:   { id: 'slow',   label: 'ゆっくり', short: '0.6x', playMs: 1200, passMs: 750, clearHoldMs: 1250, specialMs: 1250 },
+  normal: { id: 'normal', label: '標準',     short: '1x',   playMs: 750,  passMs: 450, clearHoldMs: 1050, specialMs: 1000 },
+  fast:   { id: 'fast',   label: '高速',     short: '2x',   playMs: 350,  passMs: 250, clearHoldMs: 650,  specialMs: 600  },
+};
+
+// オンライン対戦時のホスト同期ウェイト（ゲストへの伝播を待つ）
+const ONLINE_TIMINGS = {
+  POLL_PLAYING_MS: 700,
+  POLL_LOBBY_MS: 1100,
+  HOST_STEP_WAIT_MS: 1200,
+  HOST_CLEAR_HOLD_MS: 1500,
 };
 
 // スート定義

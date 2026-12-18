@@ -1,35 +1,35 @@
 /**
  * =====================================================================
- * 大富豪 PWA 専用バックエンド（Google Apps Script / コード.gs）
+ * 大富豪 PWA 専用バックエンド（Google Apps Script / コード.gs）v1.1
  * ---------------------------------------------------------------------
  * 機能：
  *  1. 2〜4人オンライン対戦（CacheService.getScriptCache() による高速ルーム通信）
  *     - df_create / df_join / df_rule / df_start / df_action / df_state / df_leave / df_reset
+ *     - seq 連番による軽量差分応答（変化なし時は { ok: true, unchanged: true, seq } のみ即返却）
+ *     - df_action のPOSTレスポンスに最新ルーム状態をそのまま返却（1往復短縮）
+ *     - 直近5件の recentEvents をサーバー側で保持し取りこぼしを防止
  *     - 各プレイヤーには自分の手札のみ返却し、相手の手札は非公開（handCountのみ）
  *  2. 歴戦100戦の共有保存（スプレッドシート「対戦履歴」シート）
  *     - df_history_save / df_history_list
  *     - LockService による排他制御＆matchIdでの重複保存防止・最新100戦自動維持
  *
- * 【セットアップ手順】
- *  1. Googleスプレッドシートを新規作成し、「拡張機能」→「Apps Script」を開く
- *  2. コード.gs の中身をすべて消して、このファイルの内容をそのまま貼り付けて保存
- *  3. 右上「デプロイ」→「新しいデプロイ」→ 種類「ウェブアプリ」を選択
- *     - 次のユーザーとして実行：「自分」
- *     - アクセスできるユーザー：「全員」
- *  4. 発行されたウェブアプリURLを、フロントエンドの js/config.js の
- *     const API_URL = 'ここに貼り付け'; に設定して GitHub Pages へ公開！
+ * 【アップデート手順】
+ *  1. Apps Script エディタの コード.gs をこのファイルの内容で上書き保存
+ *  2. 「デプロイ」→「デプロイを管理」→ 鉛筆アイコン → バージョン「新バージョン」→「デプロイ」
+ *     （※同じウェブアプリURLのまま最新コードが反映されます！）
  * =====================================================================
  */
 
 const ROOM_TTL_SEC = 21600; // 6時間（CacheService上限）
 const HISTORY_SHEET_NAME = '対戦履歴';
 const MAX_HISTORY_ROWS = 100;
+const MAX_RECENT_EVENTS = 5;
 
 function doGet(e) {
   return jsonOut({
     ok: true,
     service: 'daifugo-pwa-backend',
-    version: 'v1.0',
+    version: 'v1.1',
     timestamp: new Date().toISOString(),
   });
 }
@@ -88,8 +88,11 @@ function getRoom(roomId) {
   }
 }
 
-function saveRoom(room) {
+function saveRoom(room, bumpSeq) {
   const cache = CacheService.getScriptCache();
+  if (bumpSeq !== false) {
+    room.seq = (Number(room.seq) || 0) + 1;
+  }
   room.updatedAt = Date.now();
   cache.put(roomCacheKey(room.roomId), JSON.stringify(room), ROOM_TTL_SEC);
 }
@@ -136,7 +139,6 @@ function sanitizeGameStateForPlayer(fullState, playerId) {
       return p;
     });
   }
-  // カード交換の受領札も本人以外には隠す
   if (Array.isArray(copy.pendingExchanges)) {
     copy.pendingExchanges = copy.pendingExchanges.map(function (ex) {
       const highP = fullState.players && fullState.players[ex.highIdx];
@@ -150,16 +152,41 @@ function sanitizeGameStateForPlayer(fullState, playerId) {
   return copy;
 }
 
+function extractRecentEvents(gameState) {
+  if (!gameState || !Array.isArray(gameState.recentEvents)) return [];
+  return gameState.recentEvents.slice(-MAX_RECENT_EVENTS);
+}
+
 function publicRoomSummary(room) {
   return {
     roomId: room.roomId,
     hostId: room.hostId,
     status: room.status,
+    seq: Number(room.seq) || 1,
     members: room.members,
     rules: room.rules,
     lobbyOptions: room.lobbyOptions,
     updatedAt: room.updatedAt,
   };
+}
+
+function buildStateResponse(room, playerId) {
+  const isHost = room.hostId === playerId;
+  const resp = {
+    ok: true,
+    unchanged: false,
+    seq: Number(room.seq) || 1,
+    room: publicRoomSummary(room),
+    recentEvents: Array.isArray(room.recentEvents) ? room.recentEvents : [],
+  };
+  if (room.status === 'playing') {
+    if (isHost) {
+      resp.pendingMoves = room.pendingMoves || [];
+    } else {
+      resp.gameState = sanitizeGameStateForPlayer(room.gameState, playerId);
+    }
+  }
+  return resp;
 }
 
 // =====================================================================
@@ -175,16 +202,24 @@ function handleCreate(req) {
       roomId: roomId,
       hostId: playerId,
       status: 'waiting',
+      seq: 0,
       members: [{ id: playerId, name: name, joinedAt: Date.now() }],
       rules: req.rules || {},
       lobbyOptions: req.lobbyOptions || { fillWithCpu: true, cpuLevel: 5 },
       gameState: null,
+      recentEvents: [],
       pendingMoves: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    saveRoom(room);
-    return { ok: true, roomId: roomId, playerId: playerId, room: publicRoomSummary(room) };
+    saveRoom(room, true);
+    return {
+      ok: true,
+      roomId: roomId,
+      playerId: playerId,
+      seq: room.seq,
+      room: publicRoomSummary(room),
+    };
   });
 }
 
@@ -204,8 +239,14 @@ function handleJoin(req) {
     const playerId = genPlayerId();
     const name = String(req.playerName || 'ゲスト').slice(0, 12);
     room.members.push({ id: playerId, name: name, joinedAt: Date.now() });
-    saveRoom(room);
-    return { ok: true, roomId: roomId, playerId: playerId, room: publicRoomSummary(room) };
+    saveRoom(room, true);
+    return {
+      ok: true,
+      roomId: roomId,
+      playerId: playerId,
+      seq: room.seq,
+      room: publicRoomSummary(room),
+    };
   });
 }
 
@@ -216,8 +257,8 @@ function handleRule(req) {
     if (room.hostId !== req.playerId) return { ok: false, error: 'ホストのみ変更できます' };
     if (req.rules) room.rules = req.rules;
     if (req.lobbyOptions) room.lobbyOptions = req.lobbyOptions;
-    saveRoom(room);
-    return { ok: true, room: publicRoomSummary(room) };
+    saveRoom(room, true);
+    return { ok: true, seq: room.seq, room: publicRoomSummary(room) };
   });
 }
 
@@ -228,9 +269,10 @@ function handleStart(req) {
     if (room.hostId !== req.playerId) return { ok: false, error: 'ホストのみ開始できます' };
     room.status = 'playing';
     room.gameState = req.gameState || null;
+    room.recentEvents = extractRecentEvents(room.gameState);
     room.pendingMoves = [];
-    saveRoom(room);
-    return { ok: true, room: publicRoomSummary(room) };
+    saveRoom(room, true);
+    return buildStateResponse(room, req.playerId);
   });
 }
 
@@ -239,9 +281,10 @@ function handleAction(req) {
     const room = getRoom(req.roomId);
     if (!room) return { ok: false, error: '部屋が見つかりません' };
 
-    // ホストからの権威盤面同期
+    // ホストからの権威盤面同期（最新状態＋残pendingMovesを即返却）
     if (req.syncState && room.hostId === req.playerId) {
       room.gameState = req.syncState;
+      room.recentEvents = extractRecentEvents(room.gameState);
       if (Array.isArray(req.processedMoveIds) && req.processedMoveIds.length > 0) {
         const doneSet = {};
         req.processedMoveIds.forEach(function (id) { doneSet[id] = true; });
@@ -249,11 +292,11 @@ function handleAction(req) {
           return !doneSet[m.moveId];
         });
       }
-      saveRoom(room);
-      return { ok: true };
+      saveRoom(room, true);
+      return buildStateResponse(room, req.playerId);
     }
 
-    // ゲストからのアクション送信
+    // ゲストからのアクション送信（最新ルーム状態をそのまま即返却）
     if (req.move) {
       room.pendingMoves = room.pendingMoves || [];
       const exists = room.pendingMoves.some(function (m) { return m.moveId === req.move.moveId; });
@@ -263,9 +306,9 @@ function handleAction(req) {
         if (room.pendingMoves.length > 30) {
           room.pendingMoves = room.pendingMoves.slice(-30);
         }
-        saveRoom(room);
+        saveRoom(room, true);
       }
-      return { ok: true };
+      return buildStateResponse(room, req.playerId);
     }
 
     return { ok: false, error: '無効なアクションリクエストです' };
@@ -277,19 +320,18 @@ function handleState(req) {
   if (!room) {
     return { ok: false, error: '部屋が終了したか見つかりません' };
   }
+
+  const currentSeq = Number(room.seq) || 1;
+  const clientSeq = Number(req.seq);
   const isHost = room.hostId === req.playerId;
-  const resp = {
-    ok: true,
-    room: publicRoomSummary(room),
-  };
-  if (room.status === 'playing') {
-    if (isHost) {
-      resp.pendingMoves = room.pendingMoves || [];
-    } else {
-      resp.gameState = sanitizeGameStateForPlayer(room.gameState, req.playerId);
-    }
+  const hasPendingForHost = isHost && Array.isArray(room.pendingMoves) && room.pendingMoves.length > 0;
+
+  // 変化なし超軽量レスポンス（GAS応答を大幅に高速化）
+  if (!isNaN(clientSeq) && clientSeq === currentSeq && !hasPendingForHost) {
+    return { ok: true, unchanged: true, seq: currentSeq };
   }
-  return resp;
+
+  return buildStateResponse(room, req.playerId);
 }
 
 function handleLeave(req) {
@@ -300,7 +342,7 @@ function handleLeave(req) {
     if (room.members.length === 0 || room.hostId === req.playerId) {
       deleteRoom(room.roomId);
     } else {
-      saveRoom(room);
+      saveRoom(room, true);
     }
     return { ok: true };
   });
